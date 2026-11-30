@@ -2637,7 +2637,7 @@ class VukAwayView(discord.ui.View):
             return None
         return row
 
-    @discord.ui.button(label="DA — podseti Vuka", emoji="✅", style=discord.ButtonStyle.success, custom_id="vukaway_yes")
+    @discord.ui.button(label="Da", style=discord.ButtonStyle.success, custom_id="vukaway_yes")
     async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
         row = await self._get(interaction)
         if not row:
@@ -2648,11 +2648,11 @@ class VukAwayView(discord.ui.View):
         conn.commit()
         conn.close()
         await interaction.response.edit_message(
-            content=interaction.message.content + f"\n\n✅ Važi — podsetiću Vuka čim uđe u radne sate ({due.strftime('%d.%m. %H:%M')}).",
+            content=interaction.message.content + f"\n✅ Podsetiću ga u {due.strftime('%H:%M')}.",
             view=None,
         )
 
-    @discord.ui.button(label="NE", emoji="❌", style=discord.ButtonStyle.secondary, custom_id="vukaway_no")
+    @discord.ui.button(label="Ne", style=discord.ButtonStyle.secondary, custom_id="vukaway_no")
     async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
         row = await self._get(interaction)
         if not row:
@@ -2661,7 +2661,7 @@ class VukAwayView(discord.ui.View):
         conn.execute("UPDATE vuk_away SET status='no' WHERE bot_msg_id=?", (row["bot_msg_id"],))
         conn.commit()
         conn.close()
-        await interaction.response.edit_message(content=interaction.message.content + "\n\n👍 U redu, bez podsetnika.", view=None)
+        await interaction.response.edit_message(content=interaction.message.content + "\n👍 Ok.", view=None)
 
 
 async def vuk_away_check(message):
@@ -2679,9 +2679,8 @@ async def vuk_away_check(message):
     nxt = _vuk_next_start()
     day = "danas" if nxt.date() == _local_now().date() else "sutra"
     m = await message.reply(
-        f"🌙 {message.author.mention} — Vuk je trenutno **van radnog vremena** (radi 9–14h i 17–22h), ponovo je dostupan **{day} u {nxt.strftime('%H:%M')}**.\n"
-        f"Da li misliš da će ti Vuk biti od pomoći kada ponovo uđe u radne sate? Ako klikneš **DA**, podsetiću ga čim počne smena.\n"
-        f"⚠️ Ako ti je hitno, molim te kontaktiraj **management u tiketu** ili **VA tim u svojoj radnoj grupi**.",
+        f"🌙 Vuk nije tu do {day} {nxt.strftime('%H:%M')}. Da ga podsetim?\n"
+        f"Hitno → management u tiketu ili VA tim u grupi.",
         view=VukAwayView(),
         allowed_mentions=discord.AllowedMentions(users=[message.author], roles=False, everyone=False, replied_user=False),
     )
@@ -3478,9 +3477,16 @@ async def model_autocomplete(interaction: discord.Interaction, current: str):
     return [app_commands.Choice(name=c, value=c) for c in matches]
 
 
+REASSIGN_PAUSED = True  # od 01.12.2026 /reassign se ne koristi (False = ponovo uključi)
+
+
 @tree.command(name="reassign", description="Prijavi reassign prodaje", guild=GUILD_OBJ)
 @app_commands.autocomplete(model=model_autocomplete)
 async def reassign_cmd(interaction: discord.Interaction, model: str):
+    if REASSIGN_PAUSED:
+        return await interaction.response.send_message(
+            "⏸ /reassign je trenutno **pauziran** i više se ne koristi.", ephemeral=True,
+        )
     if not _is_reassign_channel(interaction.channel):
         ch = interaction.channel
         return await interaction.response.send_message(
@@ -7601,7 +7607,7 @@ CHELP_TEXT = (
     "`/multioff` — više uzastopnih off dana; ako je neki zauzet, šalješ zahtev menadžeru\n"
     "`/shiftchange` — zamena smene sa kolegom za jedan dan (samo u tiketu, menadžer odobrava)\n"
     "`/shiftswap` — promena SVOJE smene za jedan dan, bez kolege (samo u tiketu, odobrava supervisor/manager)\n"
-    "`/reassign` — prijava reassign prodaje (samo u reassign kanalima)\n"
+    "`/reassign` — ⏸ pauzirano (ne koristi se)\n"
     "`/tipreassign` — prijava reassign TIPA, isto kao /reassign (samo u reassign kanalima)\n"
     "`/farm` — forma za farm unos\n"
     "`/test` — pokreće test (45 min, radi se odmah)\n"
