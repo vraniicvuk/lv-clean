@@ -7464,6 +7464,40 @@ DAYOFF_DAILY_HOUR = 14
 DAYOFF_DAILY_DEADLINE = {"main": "19:00", "afternoon": "21:00", "graveyard": None}  # do kada javljaju (danas)
 
 
+async def _dayoff_send_shift(guild, code, label, tomorrow, manual_by=None):
+    """Pošalji 'slobodno mesto za off' u tikete svih članova smene. Vraća (poslato, bez_tiketa)."""
+    t_iso = tomorrow.isoformat()
+    t_txt = f"{SR_WEEKDAYS[tomorrow.weekday()]} {tomorrow.strftime('%d.%m.%Y')}"
+    role = guild.get_role(SHIFT_ROLES.get(code, 0))
+    members = [m for m in (role.members if role else []) if not m.bot]
+    dl = DAYOFF_DAILY_DEADLINE.get(code)
+    today = _local_now().date()
+    if tomorrow == today + timedelta(days=1):
+        dl_txt = f"Javi **danas do {dl}**" if dl else "Javi **što pre**"
+    else:
+        dl_txt = "Javi **što pre**"
+    sent, missing = 0, []
+    for m in members:
+        if any(e.get("user_id") == m.id and e.get("date") == t_iso for e in off_days):
+            continue
+        ch = find_ticket_channel(guild, m.id)
+        if not ch:
+            missing.append(m.display_name)
+            continue
+        try:
+            await ch.send(
+                f"🟢 {m.mention} — **{'sutra' if tomorrow == today + timedelta(days=1) else 'za'} ({t_txt}) ima slobodno mesto za off u {label} smeni.**\n"
+                f"{dl_txt} — pokreni `/reqoff` ovde u tiketu i izaberi taj datum (prvi koji pošalje ima prednost).",
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+            )
+            sent += 1
+        except Exception as e:
+            print(f"[DAYOFF-DAILY] {ch.name} fail: {e}", flush=True)
+        await asyncio.sleep(0.4)
+    print(f"[DAYOFF-DAILY] {label} {t_iso}{' (ručno: ' + str(manual_by) + ')' if manual_by else ''}: poslato {sent}, bez tiketa {missing}", flush=True)
+    return sent, missing
+
+
 @tasks.loop(minutes=1)
 async def dayoff_daily_ticket_loop():
     now = _local_now()
@@ -7477,35 +7511,39 @@ async def dayoff_daily_ticket_loop():
     if not guild:
         return
     tomorrow = now.date() + timedelta(days=1)
-    t_iso = tomorrow.isoformat()
-    t_txt = f"{SR_WEEKDAYS[tomorrow.weekday()]} {tomorrow.strftime('%d.%m.%Y')}"
     for code, label in SHIFT_ORDER:
-        if tomorrow in taken_dates_for_shift(code):
-            print(f"[DAYOFF-DAILY] {label} {t_iso} zauzeto — ne šaljem", flush=True)
+        if get_state(f"dayoff_manual_{code}_{tomorrow.isoformat()}"):
+            print(f"[DAYOFF-DAILY] {label} {tomorrow} — već poslato ručno (/offnotify), preskačem", flush=True)
             continue
-        role = guild.get_role(SHIFT_ROLES.get(code, 0))
-        members = [m for m in (role.members if role else []) if not m.bot]
-        dl = DAYOFF_DAILY_DEADLINE.get(code)
-        dl_txt = f"Javi **danas do {dl}**" if dl else "Javi **što pre**"
-        sent, missing = 0, []
-        for m in members:
-            if any(e.get("user_id") == m.id and e.get("date") == t_iso for e in off_days):
-                continue
-            ch = find_ticket_channel(guild, m.id)
-            if not ch:
-                missing.append(m.display_name)
-                continue
-            try:
-                await ch.send(
-                    f"🟢 {m.mention} — **sutra ({t_txt}) ima slobodno mesto za off u {label} smeni.**\n"
-                    f"{dl_txt} — pokreni `/reqoff` ovde u tiketu i izaberi sutrašnji datum (prvi koji pošalje ima prednost).",
-                    allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
-                )
-                sent += 1
-            except Exception as e:
-                print(f"[DAYOFF-DAILY] {ch.name} fail: {e}", flush=True)
-            await asyncio.sleep(0.4)
-        print(f"[DAYOFF-DAILY] {label} {t_iso}: poslato {sent}, bez tiketa {missing}", flush=True)
+        if tomorrow in taken_dates_for_shift(code):
+            print(f"[DAYOFF-DAILY] {label} {tomorrow} zauzeto — ne šaljem", flush=True)
+            continue
+        await _dayoff_send_shift(guild, code, label, tomorrow)
+
+
+@tree.command(name="offnotify", description="Manager: odmah pošalji 'slobodno mesto za off' u tikete jedne smene", guild=GUILD_OBJ)
+@app_commands.describe(smena="Kojoj smeni šalješ", datum="Za koji dan (prazno = sutra)")
+@app_commands.choices(smena=[
+    app_commands.Choice(name="GRAVEYARD", value="graveyard"),
+    app_commands.Choice(name="AFTERNOON", value="afternoon"),
+    app_commands.Choice(name="MAIN", value="main"),
+])
+@app_commands.autocomplete(datum=shiftchange_date_autocomplete)
+@need_off_manager()
+async def offnotify(interaction: discord.Interaction, smena: app_commands.Choice[str], datum: str = ""):
+    d = parse_date_str(datum) if (datum or "").strip() else (_local_now().date() + timedelta(days=1))
+    if not d:
+        return await interaction.response.send_message("❌ Izaberi datum iz liste.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    code, label = smena.value, smena.name
+    set_state(f"dayoff_manual_{code}_{d.isoformat()}", str(interaction.user.id))  # automatska u 14h se preskače
+    warn = " ⚠️ (taj dan je već pun po pravilu — poslato svejedno)" if d in taken_dates_for_shift(code) else ""
+    sent, missing = await _dayoff_send_shift(interaction.guild, code, label, d, manual_by=interaction.user.display_name)
+    await interaction.followup.send(
+        f"✅ Poslato u {sent} tiketa ({label}, {d.strftime('%d.%m.%Y')}){warn}. Automatska poruka u 14h za taj dan i smenu se neće slati."
+        + (f"\nBez tiketa: {', '.join(missing)}" if missing else ""),
+        ephemeral=True,
+    )
 
 
 @dayoff_daily_ticket_loop.before_loop
