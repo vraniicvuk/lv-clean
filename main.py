@@ -2329,8 +2329,10 @@ async def tq_forward_message(message):
 
 
 class TicketAnswerView(discord.ui.View):
-    def __init__(self, take=False, answer=True):
+    def __init__(self, take=False, answer=True, cancel=False):
         super().__init__(timeout=None)
+        if cancel:
+            self.add_item(_TQButton("Otkaži penal", "↩️", discord.ButtonStyle.danger, "tq:cancel"))
         if answer:
             self.add_item(_TQButton("Pomoglo", "✅", discord.ButtonStyle.success, "tq:ok"))
             self.add_item(_TQButton("Nije pomoglo", "❌", discord.ButtonStyle.danger, "tq:no"))
@@ -2346,6 +2348,12 @@ class _TQButton(discord.ui.Button):
     async def callback(self, interaction: discord.Interaction):
         btn = self.custom_id.split(":", 1)[1]
         u = interaction.user
+        if btn == "cancel" and not {1410958063824801802, 1410962105749995591}.intersection(r.id for r in getattr(u, "roles", [])):
+            await interaction.response.send_message("Penal mogu da otkažu samo supervizor i menadžer.", ephemeral=True)
+            return
+        if btn == "cancel":
+            # odgovor odmah (Discord daje 3 s), pa tek onda javljanje support botu
+            await interaction.response.send_message("Zabeleženo: otkazivanje penala.", ephemeral=True)
         await _tq_send({
             "type": "button",
             "button": btn,
@@ -2356,6 +2364,8 @@ class _TQButton(discord.ui.Button):
             "channel_name": getattr(interaction.channel, "name", ""),
             "message_id": str(interaction.message.id),
         })
+        if btn == "cancel":
+            return
         labels = {"ok": "✅ Pomoglo", "no": "❌ Nije pomoglo", "urgent": "🚨 Hitno", "take": "🙋 Preuzimam"}
         if btn == "take":
             try:
@@ -2369,7 +2379,7 @@ class _TQButton(discord.ui.Button):
 class TicketAnswerFullView(TicketAnswerView):
     """Registracija svih custom_id-jeva za persistent dugmad posle restarta."""
     def __init__(self):
-        super().__init__(take=True, answer=True)
+        super().__init__(take=True, answer=True, cancel=True)
 
 
 async def _tq_json(request):
@@ -2389,14 +2399,14 @@ async def handle_tq_answer(request):
 
 
 async def handle_tq_post(request):
-    """POST /post {token, channel_id, text, reply_to?, take?=true} → objava (tagovi) sa dugmetom Preuzimam."""
+    """POST /post {token, channel_id, text, reply_to?, take?=true, cancel?=false} → objava (tagovi) sa dugmetom Preuzimam / Otkaži penal."""
     data = await _tq_json(request)
     if not _tq_in_ok(request, data):
         return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
-    return await _tq_post(data, answer=False, take=bool(data.get("take", True)))
+    return await _tq_post(data, answer=False, take=bool(data.get("take", True)), cancel=bool(data.get("cancel", False)))
 
 
-async def _tq_post(data, answer, take):
+async def _tq_post(data, answer, take, cancel=False):
     try:
         ch = bot.get_channel(int(data.get("channel_id"))) or await bot.fetch_channel(int(data.get("channel_id")))
     except Exception:
@@ -2412,7 +2422,7 @@ async def _tq_post(data, answer, take):
             ref = discord.MessageReference(message_id=int(data["reply_to"]), channel_id=ch.id, fail_if_not_exists=False)
         except Exception:
             ref = None
-    view = TicketAnswerView(take=take, answer=answer) if (take or answer) else None
+    view = TicketAnswerView(take=take, answer=answer, cancel=cancel) if (take or answer or cancel) else None
     try:
         msgs = []
         chunks = [text[i:i + 1900] for i in range(0, len(text), 1900)]
@@ -2427,7 +2437,7 @@ async def _tq_post(data, answer, take):
             msgs.append(str(m.id))
     except Exception as e:
         return web.json_response({"ok": False, "error": f"{type(e).__name__}: {e}"}, status=500)
-    return web.json_response({"ok": True, "message_id": msgs[-1], "message_ids": msgs})
+    return web.json_response({"ok": True, "message_id": msgs[-1], "message_ids": msgs, "cancel": cancel})
 
 
 async def handle_tq_dayoffs(request):
