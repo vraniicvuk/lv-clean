@@ -305,19 +305,27 @@ def holiday_conflict(user_id, new_isos):
     return None
 
 
+MAX_OFF_PER_SHIFT_DAY = 2  # koliko ljudi iz iste smene sme biti off istog dana
+
+
 def taken_dates_for_shift(shift):
+    """Dan je 'zauzet' tek kad je već MAX_OFF_PER_SHIFT_DAY različitih ljudi iz te smene off."""
     out = set()
     if shift == "staff":
         return out  # staff off ne blokiraju ni chatterski ni međusobni dani
     today = _local_now().date()
+    per_day = {}
     for e in off_days:
         if e.get("shift") == shift and e.get("date") not in HOLIDAY_DATES:
             try:
                 d = datetime.strptime(e["date"], "%Y-%m-%d").date()
                 if d >= today:
-                    out.add(d)
+                    per_day.setdefault(d, set()).add(e.get("user_id"))
             except Exception:
                 pass
+    for d, users in per_day.items():
+        if len(users) >= MAX_OFF_PER_SHIFT_DAY:
+            out.add(d)
     return out
 
 
