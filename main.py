@@ -3477,7 +3477,8 @@ async def model_autocomplete(interaction: discord.Interaction, current: str):
     return [app_commands.Choice(name=c, value=c) for c in matches]
 
 
-REASSIGN_PAUSED = True  # od 01.12.2026 /reassign se ne koristi (False = ponovo uključi)
+REASSIGN_PAUSED = False  # True = /reassign potpuno ugašen
+REASSIGN_ONLY_MONTH = "2026-11"  # od 01.12.2026 /reassign samo za zaostale novembarske datume ("" = normalno, 3 dana)
 
 
 @tree.command(name="reassign", description="Prijavi reassign prodaje", guild=GUILD_OBJ)
@@ -3486,6 +3487,21 @@ async def reassign_cmd(interaction: discord.Interaction, model: str):
     if REASSIGN_PAUSED:
         return await interaction.response.send_message(
             "⏸ /reassign je trenutno **pauziran** i više se ne koristi.", ephemeral=True,
+        )
+    if REASSIGN_ONLY_MONTH:
+        y, mo = map(int, REASSIGN_ONLY_MONTH.split("-"))
+        first = datetime(y, mo, 1).date()
+        nxt = datetime(y + (mo == 12), mo % 12 + 1, 1).date()
+        last = min(nxt - timedelta(days=1), _local_now().date())
+        nov_dates = [last - timedelta(days=i) for i in range((last - first).days + 1)]
+        if not nov_dates or not _is_reassign_channel(interaction.channel):
+            return await interaction.response.send_message(
+                f"❌ /reassign se sada koristi samo za zaostale reassignove iz {first.strftime('%m.%Y')} i samo u reassigns kanalima.", ephemeral=True,
+            )
+        return await interaction.response.send_message(
+            f"🗓 Izaberi datum za **{model}** (samo {first.strftime('%m.%Y')} — /reassign za nove datume više ne radi):",
+            view=ReassignDateView(model, nov_dates),
+            ephemeral=True,
         )
     if not _is_reassign_channel(interaction.channel):
         ch = interaction.channel
@@ -3530,11 +3546,12 @@ def build_reassign_dates():
 class ReassignDateSelect(discord.ui.Select):
     def __init__(self, dates):
         rel = {0: "DANAS", 1: "JUČE", 2: "PREKJUČE"}
+        today = _local_now().date()
         options = []
         for i, d in enumerate(dates):
             options.append(
                 discord.SelectOption(
-                    label=rel[i],
+                    label=rel.get((today - d).days, d.strftime("%d.%m.%Y")),
                     value=d.isoformat(),
                     description=f"{d.strftime('%d.%m.%Y')} · {SR_WEEKDAYS[d.weekday()]}",
                 )
@@ -7607,7 +7624,7 @@ CHELP_TEXT = (
     "`/multioff` — više uzastopnih off dana; ako je neki zauzet, šalješ zahtev menadžeru\n"
     "`/shiftchange` — zamena smene sa kolegom za jedan dan (samo u tiketu, menadžer odobrava)\n"
     "`/shiftswap` — promena SVOJE smene za jedan dan, bez kolege (samo u tiketu, odobrava supervisor/manager)\n"
-    "`/reassign` — ⏸ pauzirano (ne koristi se)\n"
+    "`/reassign` — samo za zaostale reassignove iz novembra (za nove datume više ne radi)\n"
     "`/tipreassign` — prijava reassign TIPA, isto kao /reassign (samo u reassign kanalima)\n"
     "`/farm` — forma za farm unos\n"
     "`/test` — pokreće test (45 min, radi se odmah)\n"
