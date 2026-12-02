@@ -3710,14 +3710,15 @@ async def add_done_reactions(reassigns, delay=0.3):
 
 
 def build_reassign_xlsx(reassigns):
-    """Vraća (bytes, broj_redova). Kolone: creator / fan / date / sale amount ($)."""
+    """Vraća (bytes, broj_redova). Kolone: creator / fan / date / sale amount ($); za TIP export + chatter."""
     from openpyxl import Workbook
     from openpyxl.styles import Font
 
+    is_tip = any(r.get("kind") == "tip" for r in reassigns)
     wb = Workbook()
     ws = wb.active
-    ws.title = "Reassigns"
-    ws.append(["creator", "fan", "date", "sale amount ($)"])
+    ws.title = "Tips" if is_tip else "Reassigns"
+    ws.append(["creator", "fan", "date", "tip amount ($)" if is_tip else "sale amount ($)"] + (["chatter"] if is_tip else []))
     rows = 0
     ordered = sorted(
         reassigns,
@@ -3731,9 +3732,9 @@ def build_reassign_xlsx(reassigns):
                 name, sale = fan
             except Exception:
                 name, sale = str(fan), 0
-            ws.append([r.get("model") or "", name or "", date_txt, _parse_sale(sale)])
+            ws.append([r.get("model") or "", name or "", date_txt, _parse_sale(sale)] + ([r.get("chatter") or ""] if is_tip else []))
             rows += 1
-    for col, width in (("A", 28), ("B", 30), ("C", 14), ("D", 16)):
+    for col, width in (("A", 28), ("B", 30), ("C", 14), ("D", 16), ("E", 22)):
         ws.column_dimensions[col].width = width
     for cell in ws[1]:
         cell.font = Font(bold=True)
@@ -3854,7 +3855,8 @@ class ReassignListActions(discord.ui.View):
     async def export_xlsx(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         try:
-            await send_reassign_xlsx(interaction, self.all_reassigns, "reassigns")
+            await send_reassign_xlsx(interaction, self.all_reassigns,
+                                     "tips" if any(r.get("kind") == "tip" for r in self.all_reassigns) else "reassigns")
         except Exception as e:
             print("[EXPORT] fail:", e, flush=True)
             await interaction.followup.send(f"❌ Export nije uspeo: {e}", ephemeral=True)
@@ -4028,8 +4030,10 @@ async def _list_reassigns_range(interaction, od, do_, status, group_by, model_q=
     done_reassigns = get_reassigns(done=True, kind=kind)
     for r in open_reassigns:
         r["done"] = False
+        r["kind"] = kind
     for r in done_reassigns:
         r["done"] = True
+        r["kind"] = kind
     reassigns = open_reassigns + done_reassigns
     if not reassigns:
         return await interaction.followup.send("Nema tip reassignova." if kind == "tip" else "Nema reassignova.", ephemeral=True)
@@ -4281,6 +4285,47 @@ async def rtotal(interaction: discord.Interaction, ceter: str, mesec: str = None
         f"Ukupno: ${total_usd:,.0f}",
         ephemeral=True,
     )
+
+
+@tree.command(name="tiptotal", description="Zbir TIP reassignova za mesec — jedan ceter ili svi (prazno)", guild=GUILD_OBJ)
+@app_commands.describe(ceter="Ime cetera (prazno = svi ceteri)", mesec="Mesec u formatu MM.YYYY (npr. 11.2026)")
+@need_off_manager()
+async def tiptotal(interaction: discord.Interaction, ceter: str = None, mesec: str = None):
+    await interaction.response.defer(ephemeral=True)
+    now = _local_now()
+    if not mesec:
+        month = now.strftime("%Y-%m")
+    else:
+        m = re.match(r"^(\d{1,2})\.(\d{4})$", mesec.strip())
+        if not m:
+            return await interaction.followup.send("❌ Format meseca: MM.YYYY", ephemeral=True)
+        month = f"{m.group(2)}-{int(m.group(1)):02d}"
+    tips = get_reassigns(done=False, kind="tip") + get_reassigns(done=True, kind="tip")
+    query = (ceter or "").strip().lower()
+    per = {}
+    for r in tips:
+        name = (r.get("chatter") or "—").strip()
+        if query and name.lower() != query:
+            continue
+        d = parse_date_str(r["date"])
+        if not d or d.strftime("%Y-%m") != month:
+            continue
+        row = per.setdefault(name, {"n": 0, "fans": 0, "usd": 0.0})
+        row["n"] += 1
+        for _fan, amt in (r.get("fans") or []):
+            row["fans"] += 1
+            row["usd"] += _parse_sale(amt)
+    label = datetime.strptime(month, "%Y-%m").strftime("%m.%Y")
+    if not per:
+        return await interaction.followup.send(f"💸 Nema tip reassignova za {ceter + ' — ' if ceter else ''}{label}.", ephemeral=True)
+    lines = [f"💸 **TIP reassign — {label}**" + (f" — {ceter}" if ceter else ""), ""]
+    for name, row in sorted(per.items(), key=lambda kv: -kv[1]["usd"]):
+        lines.append(f"**{name}** — ${row['usd']:,.0f} ({row['n']} reassign, {row['fans']} fan)")
+    tot = sum(r["usd"] for r in per.values())
+    lines += ["", f"Ukupno: **${tot:,.0f}** · ceter(a): {len(per)} · reassignova: {sum(r['n'] for r in per.values())}"]
+    text = "\n".join(lines)
+    for i in range(0, len(text), 1900):
+        await interaction.followup.send(text[i:i + 1900], ephemeral=True)
 
 
 @tree.command(name="rtotaltotal", description="Zbir svih reassignova svih cetera za mesec (gross)", guild=GUILD_OBJ)
