@@ -7119,6 +7119,7 @@ async def handle_qcmove(request):
     results = []
     for mv in data.get("moves", []):
         ime = str(mv.get("ime", ""))
+        tk = await _qcmove_ticket(guild, mv, ime)
         try:
             uid = int(mv.get("discord_id"))
             target = guild.get_channel(int(mv.get("to_category")))
@@ -7157,7 +7158,41 @@ async def handle_qcmove(request):
         except Exception as e:
             print("[QCMOVE] fail:", ime, e, flush=True)
             results.append({"ime": ime, "ok": False, "error": f"{type(e).__name__}"})
+        finally:
+            if results and results[-1].get("ime") == ime:
+                results[-1].update(tk)
     return web.json_response({"ok": True, "results": results})
+
+
+async def _qcmove_ticket(guild, mv, ime):
+    """Tiket kanal chattera (ticket-*/tiket-* gde chatter ima svoju permisiju) -> tiket kategorija novog tima.
+    Permisije se NE diraju (bez sync). Bez ticket_to_category -> nista (prazan dict)."""
+    cid = mv.get("ticket_to_category")
+    if not cid:
+        return {}
+    try:
+        uid = int(mv.get("discord_id"))
+        target = guild.get_channel(int(cid))
+        if not isinstance(target, discord.CategoryChannel):
+            return {"ticket_ok": False, "ticket_error": "tiket kategorija ne postoji"}
+        found = [
+            ch for ch in guild.text_channels
+            if ch.name.lower().startswith(("ticket-", "tiket-"))
+            and any(t.id == uid for t in ch.overwrites if not isinstance(t, discord.Role))
+        ]
+        if not found:
+            return {"ticket_ok": False, "ticket_error": "nema tiket kanal"}
+        if len(found) > 1:
+            return {"ticket_ok": False, "ticket_error": "vise tiket kanala: " + ", ".join("#" + c.name for c in found)}
+        ch = found[0]
+        if ch.category_id != target.id:
+            await ch.edit(category=target, sync_permissions=False, reason=f"rteams: {ime} promenio tim")
+        return {"ticket_ok": True, "ticket_channel": ch.name}
+    except discord.Forbidden:
+        return {"ticket_ok": False, "ticket_error": "bot nema pravo (Manage Channels)"}
+    except Exception as e:
+        print("[QCMOVE] ticket fail:", ime, e, flush=True)
+        return {"ticket_ok": False, "ticket_error": f"{type(e).__name__}"}
 
 
 async def handle_qc_ack(request):
