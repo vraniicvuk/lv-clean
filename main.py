@@ -5886,6 +5886,7 @@ async def start_bridge_server():
     app.router.add_get("/channels", handle_tq_channels)
     app.router.add_get("/dayoffs", handle_tq_dayoffs)
     app.router.add_post("/roles", handle_roles)
+    app.router.add_post("/qcmove", handle_qcmove)
     app.router.add_get("/reassigns_xlsx", handle_reassigns_xlsx)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -7094,6 +7095,67 @@ async def handle_roles(request):
             results.append({"ime": ime, "ok": not miss, **({"error": ", ".join(miss)} if miss else {})})
         except Exception as e:
             print("[ROLES] fail:", ime, e, flush=True)
+            results.append({"ime": ime, "ok": False, "error": f"{type(e).__name__}"})
+    return web.json_response({"ok": True, "results": results})
+
+
+async def handle_qcmove(request):
+    """POST /qcmove {token, qc_categories:[id], moves:[{ime, discord_id, to_category, remove_role, add_role}]}
+    Bogy /rteams: chatter promeni tim -> njegov QC kanal (kanal u nekoj QC kategoriji gde chatter ima svoju permisiju)
+    ide u QC kategoriju novog tima, bez sync permisija (chatter zadrzava pristup). Ako je QC rola druga:
+    nova rola dobija iste permisije koje je imala stara, stara se skida sa kanala. Kategorije se ne diraju."""
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not _qc_token_ok(request, data):
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    guild = bot.get_guild(int(GUILD_ID)) if GUILD_ID else None
+    if not guild:
+        return web.json_response({"ok": False, "error": "guild not found"}, status=500)
+
+    qc_cats = [guild.get_channel(int(c)) for c in data.get("qc_categories", [])]
+    qc_cats = [c for c in qc_cats if isinstance(c, discord.CategoryChannel)]
+    results = []
+    for mv in data.get("moves", []):
+        ime = str(mv.get("ime", ""))
+        try:
+            uid = int(mv.get("discord_id"))
+            target = guild.get_channel(int(mv.get("to_category")))
+            if not isinstance(target, discord.CategoryChannel):
+                results.append({"ime": ime, "ok": False, "error": "nova QC kategorija ne postoji"})
+                continue
+            found = [
+                ch for cat in qc_cats for ch in cat.text_channels
+                if any(isinstance(t, (discord.Member, discord.User, discord.Object)) and t.id == uid for t in ch.overwrites)
+            ]
+            if not found:
+                results.append({"ime": ime, "ok": False, "error": "nema QC kanal (nijedan kanal u QC kategorijama sa njegovom permisijom)"})
+                continue
+            if len(found) > 1:
+                results.append({"ime": ime, "ok": False, "error": "vise QC kanala: " + ", ".join("#" + c.name for c in found)})
+                continue
+            ch = found[0]
+            if ch.category_id != target.id:
+                await ch.edit(category=target, sync_permissions=False, reason=f"rteams: {ime} promenio tim")
+            old_role = guild.get_role(int(mv.get("remove_role")))
+            new_role = guild.get_role(int(mv.get("add_role")))
+            if not new_role:
+                results.append({"ime": ime, "ok": False, "channel": ch.name, "error": "kanal pomeren, ali nova QC rola ne postoji"})
+                continue
+            if not old_role or old_role.id != new_role.id:
+                ow = ch.overwrites_for(old_role) if old_role else discord.PermissionOverwrite()
+                if ow.is_empty():
+                    ow = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
+                                                     attach_files=True, embed_links=True)
+                await ch.set_permissions(new_role, overwrite=ow, reason=f"rteams: QC za {ime}")
+                if old_role and old_role in ch.overwrites:
+                    await ch.set_permissions(old_role, overwrite=None, reason=f"rteams: QC za {ime}")
+            results.append({"ime": ime, "ok": True, "channel": ch.name})
+        except discord.Forbidden:
+            results.append({"ime": ime, "ok": False, "error": "bot nema pravo (Manage Channels / Manage Roles na kanalu)"})
+        except Exception as e:
+            print("[QCMOVE] fail:", ime, e, flush=True)
             results.append({"ime": ime, "ok": False, "error": f"{type(e).__name__}"})
     return web.json_response({"ok": True, "results": results})
 
