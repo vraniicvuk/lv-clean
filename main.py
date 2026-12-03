@@ -6824,8 +6824,8 @@ async def reqoff(interaction: discord.Interaction):
     if not shift:
         return
     taken = taken_dates_for_shift(shift)
-    # /reqoff dozvoljava i sutrašnji dan (/off kreće od prekosutra)
-    dates = [_local_now().date() + timedelta(days=1)] + build_date_range()
+    # /reqoff dozvoljava i današnji i sutrašnji dan (/off kreće od prekosutra)
+    dates = [_local_now().date(), _local_now().date() + timedelta(days=1)] + build_date_range()
 
     async def on_pick(i, d):
         iso = d.isoformat()
