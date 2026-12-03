@@ -2937,7 +2937,8 @@ def format_channel_schedule(info):
     return models_text
 
 
-async def route_schedule(guild, text, check_channel=None):
+async def route_schedule(guild, text, check_channel=None, dry_run=False):
+    """dry_run=True: ništa ne šalje, samo vraća check_line(s) (za izmenjen raspored na Telegramu)."""
     blocks = parse_schedule(text)
     if not blocks:
         return {"ok": False, "error": "Nisam pronašao nijedan TEAM u tekstu."}
@@ -2948,7 +2949,7 @@ async def route_schedule(guild, text, check_channel=None):
 
     sent = []
     skipped = []
-    for block in blocks:
+    for block in ([] if dry_run else blocks):
         models = block["models"]
         if not models:
             skipped.append(f"{block['header']} (off)")
@@ -3010,7 +3011,7 @@ async def route_schedule(guild, text, check_channel=None):
     check_line = "!check " + ", ".join(_dedupe(first_half)) if first_half else "!check"
     check_line_second = "!check " + ", ".join(_dedupe(second_half)) if second_half else ""
 
-    if check_channel is not None:
+    if check_channel is not None and not dry_run:
         try:
             full = ", ".join(_dedupe(first_half + second_half))
             await check_channel.send("!check " + full if full else "!check")
@@ -5906,7 +5907,7 @@ async def handle_bridge_as(request):
             check_channel = bot.get_channel(int(AS_CHECK_CHANNEL_ID))
         except Exception:
             check_channel = None
-    result = await route_schedule(guild, text, check_channel=check_channel)
+    result = await route_schedule(guild, text, check_channel=check_channel, dry_run=bool(data.get("dry_run")))
     return web.json_response(result)
 
 
