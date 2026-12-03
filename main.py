@@ -5932,6 +5932,7 @@ async def start_bridge_server():
     app.router.add_get("/dayoffs", handle_tq_dayoffs)
     app.router.add_post("/roles", handle_roles)
     app.router.add_post("/qcmove", handle_qcmove)
+    app.router.add_post("/qcteam", handle_qcteam)
     app.router.add_get("/reassigns_xlsx", handle_reassigns_xlsx)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -7206,6 +7207,59 @@ async def handle_qcmove(request):
         finally:
             if results and results[-1].get("ime") == ime:
                 results[-1].update(tk)
+    return web.json_response({"ok": True, "results": results})
+
+
+async def handle_qcteam(request):
+    """POST /qcteam {token, changes:[{team, category, remove_role, add_role}]}
+    Bogy /qc roster: druga QC osoba preuzima tim -> nova QC rola dobija pristup QC kategoriji tima i SVIM kanalima
+    u njoj (iste permisije koje je imala stara rola; ako stara nije imala nista: view/send/history/attach/embed),
+    stara QC rola se skida sa kategorije i tih kanala. Druge kategorije i permisije chattera se ne diraju."""
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not _qc_token_ok(request, data):
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    guild = bot.get_guild(int(GUILD_ID)) if GUILD_ID else None
+    if not guild:
+        return web.json_response({"ok": False, "error": "guild not found"}, status=500)
+
+    results = []
+    for chg in data.get("changes", []):
+        team = str(chg.get("team", ""))
+        try:
+            cat = guild.get_channel(int(chg.get("category")))
+            if not isinstance(cat, discord.CategoryChannel):
+                results.append({"team": team, "ok": False, "error": "QC kategorija ne postoji"})
+                continue
+            new_role = guild.get_role(int(chg.get("add_role")))
+            old_role = guild.get_role(int(chg["remove_role"])) if chg.get("remove_role") else None
+            if not new_role:
+                results.append({"team": team, "ok": False, "error": "nova QC rola ne postoji"})
+                continue
+            reason = f"qc roster: {team} -> {new_role.name}"
+            failed, done = [], 0
+            for ch in [cat, *cat.channels]:
+                try:
+                    ow = ch.overwrites_for(old_role) if old_role else discord.PermissionOverwrite()
+                    if ow.is_empty():
+                        ow = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
+                                                         attach_files=True, embed_links=True)
+                    await ch.set_permissions(new_role, overwrite=ow, reason=reason)
+                    if old_role and old_role.id != new_role.id and old_role in ch.overwrites:
+                        await ch.set_permissions(old_role, overwrite=None, reason=reason)
+                    if ch is not cat:
+                        done += 1
+                except discord.Forbidden:
+                    failed.append("#" + ch.name)
+            res = {"team": team, "ok": not failed, "channels": done}
+            if failed:
+                res["error"] = "bot nema pravo (Manage Roles) na: " + ", ".join(failed[:10])
+            results.append(res)
+        except Exception as e:
+            print("[QCTEAM] fail:", team, e, flush=True)
+            results.append({"team": team, "ok": False, "error": f"{type(e).__name__}"})
     return web.json_response({"ok": True, "results": results})
 
 
