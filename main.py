@@ -2091,34 +2091,53 @@ async def close_ticket(interaction: discord.Interaction):
 
     await interaction.response.send_message("**Zatvaram ticket i čuvam transcript...**", ephemeral=False)
 
-    transcript_cat = interaction.guild.get_channel(1504739040706953228)
+    transcript_cat = interaction.guild.get_channel(TRANSCRIPT_CATEGORY_ID)
+    saved_in = None
+    try:
+        messages = [msg async for msg in interaction.channel.history(limit=None, oldest_first=True)]
+        lines = [
+            f"Transcript ticketa: {interaction.channel.name}",
+            f"Zatvorio: {interaction.user.display_name} ({interaction.user.id})",
+            f"Vreme zatvaranja (UTC): {discord.utils.utcnow().strftime('%d.%m.%Y %H:%M')}",
+            "=" * 60, "",
+        ]
+        for msg in messages:
+            time_str = msg.created_at.strftime("%d.%m.%Y %H:%M")
+            lines.append(f"[{time_str}] {msg.author.display_name}: {msg.content}")
+            for e in msg.embeds:
+                if e.title or e.description:
+                    lines.append(f"   [embed] {e.title or ''} {e.description or ''}".rstrip())
+            if msg.attachments:
+                lines.append(f"   Prilozi: {', '.join(a.url for a in msg.attachments)}")
+        txt = "\n".join(lines)
+        fname = f"transcript-{interaction.channel.name}.txt"
+        head = (f"📄 **Transcript:** {interaction.channel.name} · zatvorio {interaction.user.mention} · "
+                f"{len(messages)} poruka")
+        target = None
+        if transcript_cat:
+            try:
+                target = await transcript_cat.create_text_channel(
+                    name=f"transcript-{interaction.channel.name.replace('ticket-', '')}"[:95]
+                )
+            except Exception as e:
+                print(f"[CLOSE] transcript kanal nije napravljen (kategorija puna?): {e}", flush=True)
+        if target is None:
+            raise RuntimeError("nema transcript kanala")
+        await target.send(head, file=discord.File(io.BytesIO(txt.encode("utf-8")), filename=fname),
+                          allowed_mentions=discord.AllowedMentions.none())
+        saved_in = target
+    except Exception as e:
+        print(f"[CLOSE] Transcript error: {e}", flush=True)
 
-    # Čuvanje transcripta
-    if transcript_cat:
-        try:
-            messages = [msg async for msg in interaction.channel.history(limit=1000, oldest_first=True)]
-            transcript_text = f"**Transcript ticketa:** {interaction.channel.name}\n"
-            transcript_text += f"**Vreme zatvaranja:** {discord.utils.utcnow().strftime('%d.%m.%Y %H:%M')}\n"
-            transcript_text += "="*60 + "\n\n"
-
-            for msg in messages:
-                time_str = msg.created_at.strftime("%d.%m.%Y %H:%M")
-                transcript_text += f"[{time_str}] {msg.author.display_name}: {msg.content}\n"
-                if msg.attachments:
-                    transcript_text += f"   Prilozi: {', '.join([a.url for a in msg.attachments])}\n"
-
-            transcript_channel = await transcript_cat.create_text_channel(
-                name=f"transcript-{interaction.channel.name.replace('ticket-', '')}"
-            )
-            await transcript_channel.send(transcript_text)
-        except Exception as e:
-            print(f"Transcript error: {e}")
-
-    await asyncio.sleep(2)
+    if not saved_in:
+        # transcript nije sačuvan → NE briši tiket
+        return await interaction.followup.send("❌ Transcript nije uspeo da se sačuva — tiket NIJE obrisan. Javi Vuku.")
+    await interaction.followup.send(f"✅ Transcript sačuvan u {saved_in.mention}. Brišem tiket za 3s...")
+    await asyncio.sleep(3)
     try:
         await interaction.channel.delete(reason=f"Closed with transcript by {interaction.user}")
-    except:
-        await interaction.followup.send("Ticket zatvoren, ali transcript nije uspeo da se sačuva.", ephemeral=True)
+    except Exception as e:
+        print(f"[CLOSE] delete fail: {e}", flush=True)
 
 
 # ========== /delete - Potpuno brisanje bez transcripta ==========
