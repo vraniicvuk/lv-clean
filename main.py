@@ -1369,8 +1369,8 @@ class QCEditorView(discord.ui.View):
 # ========== QC COMPLIANCE: svaki radni dan bar jedan /qc report (bilo koji kanal) ==========
 QC_PEOPLE = {
     424921277212393472: "ticket-rema",
-    410482844469821470: "ticket-razor",
-    198739070665359361: "ticket-ikachu",
+    # 410482844469821470: "ticket-razor",   # od 04.12.2026 ne radi QC
+    # 198739070665359361: "ticket-ikachu",  # od 04.12.2026 ne radi QC
 }
 QC_MIN_PER_DAY = 1
 QC_CHECK_HOUR = 10  # u 10h proverava prethodni dan (Beograd)
