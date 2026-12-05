@@ -7315,6 +7315,61 @@ async def _qcmove_ticket(guild, mv, ime):
         return {"ticket_ok": False, "ticket_error": f"{type(e).__name__}"}
 
 
+async def _qcleave_ticket(guild, uid, ime):
+    """Bogy 2026-12-05: tiket chattera koji je otisao se ZATVARA kao /close: transcript (.txt) u transcript kanal,
+    pa se tiket brise. Ako transcript ne uspe tiket se NE brise."""
+    try:
+        found = [
+            ch for ch in guild.text_channels
+            if ch.name.lower().startswith(("ticket-", "tiket-"))
+            and any(t.id == uid for t in ch.overwrites if not isinstance(t, discord.Role))
+        ]
+        if not found:
+            return {"ticket_ok": False, "ticket_error": "nema tiket kanal"}
+        if len(found) > 1:
+            return {"ticket_ok": False, "ticket_error": "vise tiket kanala: " + ", ".join("#" + c.name for c in found)}
+        ch = found[0]
+        transcript_cat = guild.get_channel(TRANSCRIPT_CATEGORY_ID)
+        target = None
+        try:
+            if not transcript_cat:
+                raise RuntimeError("nema transcript kategorije")
+            messages = [msg async for msg in ch.history(limit=None, oldest_first=True)]
+            lines = [
+                f"Transcript ticketa: {ch.name}",
+                f"Zatvoreno automatski: chatter otisao ({ime})",
+                f"Vreme zatvaranja (UTC): {discord.utils.utcnow().strftime('%d.%m.%Y %H:%M')}",
+                "=" * 60, "",
+            ]
+            for msg in messages:
+                lines.append(f"[{msg.created_at.strftime('%d.%m.%Y %H:%M')}] {msg.author.display_name}: {msg.content}")
+                for e in msg.embeds:
+                    if e.title or e.description:
+                        lines.append(f"   [embed] {e.title or ''} {e.description or ''}".rstrip())
+                if msg.attachments:
+                    lines.append(f"   Prilozi: {', '.join(a.url for a in msg.attachments)}")
+            target = await transcript_cat.create_text_channel(name=f"transcript-{ch.name.split('-', 1)[1]}"[:95])
+            await target.send(
+                f"📄 **Transcript:** {ch.name} · chatter otisao ({ime}) · {len(messages)} poruka",
+                file=discord.File(io.BytesIO(chr(10).join(lines).encode("utf-8")), filename=f"transcript-{ch.name}.txt"),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except Exception as e:
+            print(f"[QCLEAVE] transcript fail za {ime}: {e}", flush=True)
+            target = None
+        if target is None:
+            # transcript nije sacuvan -> tiket se NE brise (isto kao /close)
+            return {"ticket_ok": False, "ticket_channel": ch.name, "ticket_error": "transcript nije uspeo, tiket NIJE obrisan"}
+        name = ch.name
+        await ch.delete(reason=f"chatter otisao: {ime} (transcript sacuvan)")
+        return {"ticket_ok": True, "ticket_closed": True, "ticket_channel": name, "transcript_channel": target.name}
+    except discord.Forbidden:
+        return {"ticket_ok": False, "ticket_error": "bot nema pravo (Manage Channels)"}
+    except Exception as e:
+        print("[QCLEAVE] ticket fail:", ime, e, flush=True)
+        return {"ticket_ok": False, "ticket_error": f"{type(e).__name__}"}
+
+
 async def handle_qcleave(request):
     """POST /qcleave {token, qc_categories:[id], ticket_category, kick, people:[{ime, discord_id}]}
     kick=true -> posle kanala chatter se izbacuje sa servera (kick, ne ban).
@@ -7337,8 +7392,11 @@ async def handle_qcleave(request):
     for p in data.get("people", []):
         ime = str(p.get("ime", ""))
         res = {"ime": ime}
-        # tiket: ista pretraga kao kod /qcmove, samo u kategoriju za otisle
-        res.update(await _qcmove_ticket(guild, {"discord_id": p.get("discord_id"), "ticket_to_category": data.get("ticket_category")}, ime))
+        # tiket: zatvara se kao /close (transcript pa brisanje), vidi _qcleave_ticket
+        try:
+            res.update(await _qcleave_ticket(guild, int(p.get("discord_id")), ime))
+        except Exception as e:
+            res.update({"ticket_ok": False, "ticket_error": f"{type(e).__name__}"})
         try:
             uid = int(p.get("discord_id"))
             found = [
