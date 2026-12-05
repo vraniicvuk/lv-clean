@@ -8140,6 +8140,12 @@ async def _dayoff_send_shift(guild, code, label, tomorrow, manual_by=None):
         dl_txt = f"Javi **danas do {dl}**" if dl else "Javi **što pre**"
     else:
         dl_txt = "Javi **što pre**"
+    # kada poruka ističe → bot je briše (rok danas u dl, inače na početku tog dana)
+    if dl and tomorrow == today + timedelta(days=1):
+        hh, mm_ = map(int, dl.split(":"))
+        delete_at = datetime.combine(today, datetime.min.time()).replace(hour=hh, minute=mm_)
+    else:
+        delete_at = datetime.combine(tomorrow, datetime.min.time())
     sent, missing = 0, []
     for m in members:
         if any(e.get("user_id") == m.id and e.get("date") == t_iso for e in off_days):
@@ -8149,12 +8155,21 @@ async def _dayoff_send_shift(guild, code, label, tomorrow, manual_by=None):
             missing.append(m.display_name)
             continue
         try:
-            await ch.send(
+            sent_msg = await ch.send(
                 f"🟢 {m.mention} — **{'sutra' if tomorrow == today + timedelta(days=1) else 'za'} ({t_txt}) ima slobodno mesto za off u {label} smeni.**\n"
                 f"{dl_txt} — pokreni `/reqoff` ovde u tiketu i izaberi taj datum (prvi koji pošalje ima prednost).",
                 allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
             )
             sent += 1
+            try:
+                c_ = _db()
+                c_.execute("CREATE TABLE IF NOT EXISTS dayoff_msgs (channel_id INTEGER, msg_id INTEGER, delete_at TEXT)")
+                c_.execute("INSERT INTO dayoff_msgs (channel_id, msg_id, delete_at) VALUES (?,?,?)",
+                           (ch.id, sent_msg.id, delete_at.isoformat()))
+                c_.commit()
+                c_.close()
+            except Exception as e:
+                print(f"[DAYOFF-DAILY] save msg fail: {e}", flush=True)
         except Exception as e:
             print(f"[DAYOFF-DAILY] {ch.name} fail: {e}", flush=True)
         await asyncio.sleep(0.4)
@@ -8208,6 +8223,33 @@ async def offnotify(interaction: discord.Interaction, smena: app_commands.Choice
         + (f"\nBez tiketa: {', '.join(missing)}" if missing else ""),
         ephemeral=True,
     )
+
+
+@tasks.loop(minutes=1)
+async def dayoff_msg_cleanup_loop():
+    """Briše poruke 'slobodno mesto za off' kad prođe rok (npr. 21:00 za after)."""
+    now = _local_now().replace(tzinfo=None)
+    conn = _db()
+    conn.execute("CREATE TABLE IF NOT EXISTS dayoff_msgs (channel_id INTEGER, msg_id INTEGER, delete_at TEXT)")
+    rows = conn.execute("SELECT rowid, channel_id, msg_id FROM dayoff_msgs WHERE delete_at<=?", (now.isoformat(),)).fetchall()
+    conn.close()
+    for r in rows:
+        try:
+            ch = bot.get_channel(int(r["channel_id"]))
+            if ch:
+                await ch.get_partial_message(int(r["msg_id"])).delete()
+        except Exception:
+            pass
+        c_ = _db()
+        c_.execute("DELETE FROM dayoff_msgs WHERE rowid=?", (r["rowid"],))
+        c_.commit()
+        c_.close()
+        await asyncio.sleep(0.3)
+
+
+@dayoff_msg_cleanup_loop.before_loop
+async def _before_dayoff_cleanup():
+    await bot.wait_until_ready()
 
 
 @dayoff_daily_ticket_loop.before_loop
@@ -8307,6 +8349,8 @@ async def on_ready():
             dayoff_weekly_loop.start()
         if not dayoff_daily_ticket_loop.is_running():
             dayoff_daily_ticket_loop.start()
+        if not dayoff_msg_cleanup_loop.is_running():
+            dayoff_msg_cleanup_loop.start()
         if not vuk_away_loop.is_running():
             vuk_away_loop.start()
         if not cover_ask_loop.is_running():
