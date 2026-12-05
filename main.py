@@ -5952,6 +5952,7 @@ async def start_bridge_server():
     app.router.add_get("/dayoffs", handle_tq_dayoffs)
     app.router.add_post("/roles", handle_roles)
     app.router.add_post("/qcmove", handle_qcmove)
+    app.router.add_post("/qcleave", handle_qcleave)
     app.router.add_post("/qcteam", handle_qcteam)
     app.router.add_get("/reassigns_xlsx", handle_reassigns_xlsx)
     runner = web.AppRunner(app)
@@ -7312,6 +7313,67 @@ async def _qcmove_ticket(guild, mv, ime):
     except Exception as e:
         print("[QCMOVE] ticket fail:", ime, e, flush=True)
         return {"ticket_ok": False, "ticket_error": f"{type(e).__name__}"}
+
+
+async def handle_qcleave(request):
+    """POST /qcleave {token, qc_categories:[id], ticket_category, kick, people:[{ime, discord_id}]}
+    kick=true -> posle kanala chatter se izbacuje sa servera (kick, ne ban).
+    Bogy: chatter je otisao (izbacen iz rasporeda + "Da, ugasi") -> njegov QC kanal (kanal u QC kategoriji gde chatter
+    ima svoju permisiju) se BRISE, a tiket kanal (ticket-*/tiket-* sa njegovom permisijom) ide u ticket_category,
+    bez sync permisija. QC kanal se brise samo kad je nadjen tacno jedan."""
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not _qc_token_ok(request, data):
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    guild = bot.get_guild(int(GUILD_ID)) if GUILD_ID else None
+    if not guild:
+        return web.json_response({"ok": False, "error": "guild not found"}, status=500)
+
+    qc_cats = [guild.get_channel(int(c)) for c in data.get("qc_categories", [])]
+    qc_cats = [c for c in qc_cats if isinstance(c, discord.CategoryChannel)]
+    results = []
+    for p in data.get("people", []):
+        ime = str(p.get("ime", ""))
+        res = {"ime": ime}
+        # tiket: ista pretraga kao kod /qcmove, samo u kategoriju za otisle
+        res.update(await _qcmove_ticket(guild, {"discord_id": p.get("discord_id"), "ticket_to_category": data.get("ticket_category")}, ime))
+        try:
+            uid = int(p.get("discord_id"))
+            found = [
+                ch for cat in qc_cats for ch in cat.text_channels
+                if any(isinstance(t, (discord.Member, discord.User, discord.Object)) and t.id == uid for t in ch.overwrites)
+            ]
+            if not found:
+                res.update({"ok": False, "error": "nema QC kanal"})
+            elif len(found) > 1:
+                res.update({"ok": False, "error": "vise QC kanala (nista nije obrisano): " + ", ".join("#" + c.name for c in found)})
+            else:
+                name = found[0].name
+                await found[0].delete(reason=f"chatter otisao: {ime}")
+                res.update({"ok": True, "channel": name})
+        except discord.Forbidden:
+            res.update({"ok": False, "error": "bot nema pravo (Manage Channels)"})
+        except Exception as e:
+            print("[QCLEAVE] fail:", ime, e, flush=True)
+            res.update({"ok": False, "error": f"{type(e).__name__}"})
+        # Bogy: chatter koji je otisao se izbacuje sa servera (posle kanala, da bi se kanali nasli po njegovoj permisiji)
+        if data.get("kick"):
+            try:
+                member = await ensure_member(guild, int(p.get("discord_id")))
+                if not member:
+                    res.update({"kick_ok": True, "kick_note": "nije na serveru"})
+                else:
+                    await member.kick(reason=f"chatter otisao: {ime}")
+                    res.update({"kick_ok": True})
+            except discord.Forbidden:
+                res.update({"kick_ok": False, "kick_error": "bot nema pravo (Kick Members) ili osoba ima visu rolu"})
+            except Exception as e:
+                print("[QCLEAVE] kick fail:", ime, e, flush=True)
+                res.update({"kick_ok": False, "kick_error": f"{type(e).__name__}"})
+        results.append(res)
+    return web.json_response({"ok": True, "results": results})
 
 
 async def handle_qc_ack(request):
