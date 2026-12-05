@@ -2965,6 +2965,10 @@ async def route_schedule(guild, text, check_channel=None, dry_run=False):
     meta = parse_schedule_meta(text)
     date_str = meta.get("date") if meta else None
     shift = meta.get("shift") if meta else None
+    try:
+        _sched_store(guild, meta, blocks)  # za cover-ask (ko je u kojoj smeni/timu)
+    except Exception as e:
+        print("[COVER-ASK] sched store fail:", e, flush=True)
 
     sent = []
     skipped = []
@@ -6648,6 +6652,305 @@ async def _deny_outside_ticket(interaction):
     )
 
 
+# ========== COVER ASK: posle odobrenog /reqcover pitaj kolege da uskoče ==========
+SHIFT_CYCLE = ["main", "graveyard", "afternoon"]   # main > grave > after > (sledeći dan) main
+COVER_ASK_TEAM_WAIT_MIN = 10
+MONITOR_TAKEOVER_URL = os.getenv("MONITOR_TAKEOVER_URL", "")   # Bogijev monitor-bot: ?chatter=&token=
+MONITOR_TAKEOVER_TOKEN = os.getenv("MONITOR_TAKEOVER_TOKEN", "")
+
+
+def _sched_db():
+    conn = _db()
+    conn.execute("CREATE TABLE IF NOT EXISTS sched_store (date TEXT, shift TEXT, blocks TEXT, updated_at TEXT, PRIMARY KEY (date, shift))")
+    conn.execute("CREATE TABLE IF NOT EXISTS cover_ask (id INTEGER PRIMARY KEY AUTOINCREMENT, req_id INTEGER, user_id INTEGER, "
+                 "channel_id INTEGER, msg_id INTEGER, phase TEXT, status TEXT DEFAULT 'open', created_at TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS cover_round (req_id INTEGER PRIMARY KEY, phase TEXT, started_at TEXT, "
+                 "status TEXT DEFAULT 'open', winner INTEGER, payload TEXT)")
+    return conn
+
+
+def _sched_iso(date_str):
+    d = parse_date_str(date_str or "")
+    if d:
+        return d.isoformat()
+    m = re.match(r"^\s*(\d{1,2})\.(\d{1,2})\.?\s*$", date_str or "")
+    if not m:
+        return None
+    today = _local_now().date()
+    y = today.year
+    try:
+        d = datetime(y, int(m.group(2)), int(m.group(1))).date()
+    except Exception:
+        return None
+    if (d - today).days < -180:
+        d = d.replace(year=y + 1)
+    elif (d - today).days > 180:
+        d = d.replace(year=y - 1)
+    return d.isoformat()
+
+
+def _sched_store(guild, meta, blocks):
+    """Sačuvaj raspored (sa Discord ID-jevima chattera) da bi cover-ask znao ko je u kojoj smeni/timu."""
+    if not meta or not meta.get("date") or not meta.get("shift"):
+        return
+    iso = _sched_iso(meta["date"])
+    if not iso:
+        return
+    out = []
+    for b in blocks:
+        tg = []
+        for t in b["targets"]:
+            ids = []
+            for mnt in find_chatter_mentions(guild, t["chatter"], meta["shift"]):
+                mm = re.match(r"<@!?(\d+)>", mnt)
+                if mm:
+                    ids.append(int(mm.group(1)))
+            tg.append({"kind": t["kind"], "num": t["num"], "name": t.get("name"), "chatter": t["chatter"], "ids": ids})
+        out.append({"header": b["header"], "models": b["models"], "targets": tg})
+    conn = _sched_db()
+    conn.execute("INSERT OR REPLACE INTO sched_store (date, shift, blocks, updated_at) VALUES (?,?,?,?)",
+                 (iso, meta["shift"], json.dumps(out, ensure_ascii=False), _local_now().isoformat()))
+    conn.commit()
+    conn.close()
+
+
+def _sched_get(iso, shift):
+    conn = _sched_db()
+    row = conn.execute("SELECT blocks FROM sched_store WHERE date=? AND shift=?", (iso, shift)).fetchone()
+    conn.close()
+    return json.loads(row["blocks"]) if row else None
+
+
+def _adjacent_shift(iso, shift, direction):
+    """direction=+1 sledeća smena, -1 prethodna (main > graveyard > afternoon > main sledećeg dana)."""
+    i = SHIFT_CYCLE.index(shift)
+    j = i + direction
+    d = datetime.strptime(iso, "%Y-%m-%d").date()
+    if j >= len(SHIFT_CYCLE):
+        j, d = 0, d + timedelta(days=1)
+    elif j < 0:
+        j, d = len(SHIFT_CYCLE) - 1, d - timedelta(days=1)
+    return d.isoformat(), SHIFT_CYCLE[j]
+
+
+def _find_requester(blocks, uid):
+    for b in blocks or []:
+        for idx, t in enumerate(b["targets"]):
+            if uid in t["ids"]:
+                return b, idx
+    return None, None
+
+
+async def _monitor_takeovers(name):
+    if not MONITOR_TAKEOVER_URL or not name:
+        return []
+    try:
+        def _get():
+            import requests as _rq
+            r = _rq.get(MONITOR_TAKEOVER_URL, params={"chatter": name, "token": MONITOR_TAKEOVER_TOKEN}, timeout=10)
+            return (r.json() or {}).get("models") or []
+        return await asyncio.to_thread(_get)
+    except Exception as e:
+        print("[COVER-ASK] monitor takeover fail:", e, flush=True)
+        return []
+
+
+class CoverAskView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def _row(self, interaction):
+        conn = _sched_db()
+        row = conn.execute("SELECT * FROM cover_ask WHERE msg_id=?", (interaction.message.id,)).fetchone()
+        conn.close()
+        if not row:
+            await interaction.response.send_message("❌ Ne nalazim ovaj upit.", ephemeral=True)
+            return None
+        if interaction.user.id != row["user_id"]:
+            await interaction.response.send_message("Ovo pitanje je za vlasnika tiketa.", ephemeral=True)
+            return None
+        if row["status"] != "open":
+            await interaction.response.send_message("Ovaj upit više nije aktivan.", ephemeral=True)
+            return None
+        return row
+
+    @discord.ui.button(label="DA, mogu", style=discord.ButtonStyle.success, custom_id="covask_yes")
+    async def yes(self, interaction: discord.Interaction, button: discord.ui.Button):
+        row = await self._row(interaction)
+        if not row:
+            return
+        conn = _sched_db()
+        rnd = conn.execute("SELECT * FROM cover_round WHERE req_id=?", (row["req_id"],)).fetchone()
+        if not rnd or rnd["status"] != "open":
+            conn.close()
+            return await interaction.response.send_message("Neko je već preuzeo ovaj cover. Hvala!", ephemeral=True)
+        conn.execute("UPDATE cover_round SET status='done', winner=? WHERE req_id=?", (interaction.user.id, row["req_id"]))
+        conn.execute("UPDATE cover_ask SET status='won' WHERE id=?", (row["id"],))
+        others = conn.execute("SELECT * FROM cover_ask WHERE req_id=? AND id<>? AND status='open'", (row["req_id"], row["id"])).fetchall()
+        conn.execute("UPDATE cover_ask SET status='closed' WHERE req_id=? AND id<>? AND status='open'", (row["req_id"], row["id"]))
+        conn.commit()
+        conn.close()
+        await interaction.response.defer()
+        for o in others:
+            try:
+                ch = bot.get_channel(int(o["channel_id"]))
+                if ch:
+                    await ch.get_partial_message(int(o["msg_id"])).delete()
+            except Exception:
+                pass
+        p = json.loads(rnd["payload"] or "{}")
+        models = list(p.get("models") or [])
+        extra = await _monitor_takeovers(p.get("req_name"))
+        extra = [m for m in extra if m.lower() not in {x.lower() for x in models}]
+        acc = "\n".join(f"• {m}" for m in models) or "• (nema naloga u rasporedu — pitaj kolegu)"
+        if extra:
+            acc += "\n➕ Preuzeto tokom smene:\n" + "\n".join(f"• {m}" for m in extra)
+        try:
+            await interaction.message.edit(
+                content=interaction.message.content + f"\n\n✅ **Preuzeo/la si cover.** Nalozi koje pokrivaš:\n{acc}",
+                view=None,
+            )
+        except Exception as e:
+            print("[COVER-ASK] edit fail:", e, flush=True)
+        req_ch = bot.get_channel(int(p.get("req_channel") or 0))
+        if req_ch:
+            try:
+                await req_ch.send(f"✅ <@{p.get('req_uid')}> — cover je našao/la {interaction.user.mention} ({p.get('label')}).",
+                                  allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+            except Exception:
+                pass
+
+    @discord.ui.button(label="NE", style=discord.ButtonStyle.secondary, custom_id="covask_no")
+    async def no(self, interaction: discord.Interaction, button: discord.ui.Button):
+        row = await self._row(interaction)
+        if not row:
+            return
+        conn = _sched_db()
+        conn.execute("UPDATE cover_ask SET status='no' WHERE id=?", (row["id"],))
+        conn.commit()
+        rnd = conn.execute("SELECT * FROM cover_round WHERE req_id=?", (row["req_id"],)).fetchone()
+        conn.close()
+        await interaction.response.edit_message(content=interaction.message.content + "\n\n👍 Ok, pitam ostale.", view=None)
+        if rnd and rnd["status"] == "open" and rnd["phase"] == "team":
+            await _cover_ask_expand(row["req_id"])
+
+
+async def _cover_send_asks(req_id, uids, text, phase):
+    guild = bot.get_guild(int(GUILD_ID)) if GUILD_ID else None
+    sent = 0
+    for uid in uids:
+        ch = find_ticket_channel(guild, uid) if guild else None
+        if not ch:
+            continue
+        try:
+            m = await ch.send(f"<@{uid}> {text}", view=CoverAskView(),
+                              allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+            conn = _sched_db()
+            conn.execute("INSERT INTO cover_ask (req_id, user_id, channel_id, msg_id, phase, created_at) VALUES (?,?,?,?,?,?)",
+                         (req_id, uid, ch.id, m.id, phase, _local_now().isoformat()))
+            conn.commit()
+            conn.close()
+            sent += 1
+        except Exception as e:
+            print("[COVER-ASK] send fail:", e, flush=True)
+        await asyncio.sleep(0.4)
+    return sent
+
+
+async def _cover_ask_expand(req_id):
+    conn = _sched_db()
+    rnd = conn.execute("SELECT * FROM cover_round WHERE req_id=?", (req_id,)).fetchone()
+    if not rnd or rnd["status"] != "open" or rnd["phase"] != "team":
+        conn.close()
+        return
+    conn.execute("UPDATE cover_round SET phase='all' WHERE req_id=?", (req_id,))
+    conn.commit()
+    asked = {r["user_id"] for r in conn.execute("SELECT user_id FROM cover_ask WHERE req_id=?", (req_id,)).fetchall()}
+    conn.close()
+    p = json.loads(rnd["payload"] or "{}")
+    rest = [u for u in p.get("all_uids", []) if u not in asked]
+    n = await _cover_send_asks(req_id, rest, p.get("text", ""), "all")
+    print(f"[COVER-ASK] req {req_id}: proširen na sve ({n})", flush=True)
+
+
+async def cover_ask_start(guild, req):
+    """Pozvati posle odobrenja /reqcover."""
+    try:
+        iso, shift, uid = req["date"], (req.get("shift") or "").lower(), int(req["user_id"])
+        shift = {"grave": "graveyard", "after": "afternoon"}.get(shift, shift)
+        if shift not in SHIFT_CYCLE:
+            print(f"[COVER-ASK] req {req['id']}: nepoznata smena {shift}", flush=True)
+            return
+        minutes = req.get("minutes") or "?"
+        late = req.get("cover_type") == "late"
+        cur = _sched_get(iso, shift)
+        my_block, my_idx = _find_requester(cur, uid)
+        models = (my_block or {}).get("models") or []
+        is_cover = bool(my_block) and my_block["targets"][my_idx]["kind"] == "cover"
+        # ko je "susedna" smena: kod podeljenog bloka druga/prva polovina iste smene, inače sledeća/prethodna smena
+        team_uids, all_uids = [], []
+        if my_block and len(my_block["targets"]) > 1 and ((not late and my_idx == 0) or (late and my_idx == 1)):
+            other = my_block["targets"][1 if not late else 0]
+            team_uids = list(other["ids"])
+            for b in cur:
+                if len(b["targets"]) > 1:
+                    all_uids += b["targets"][1 if not late else 0]["ids"]
+        else:
+            adj_iso, adj_shift = _adjacent_shift(iso, shift, -1 if late else +1)
+            adj = _sched_get(adj_iso, adj_shift) or []
+            for b in adj:
+                tg = b["targets"]
+                pick = tg[0] if not late else tg[-1]   # ko ulazi (prvi deo) / ko izlazi (drugi deo)
+                all_uids += pick["ids"]
+                if my_block and not is_cover and pick["kind"] == "team" and pick["num"] == my_block["targets"][my_idx]["num"]:
+                    team_uids += pick["ids"]
+        all_uids = [u for u in dict.fromkeys(all_uids) if u != uid]
+        team_uids = [u for u in dict.fromkeys(team_uids) if u != uid]
+        if not all_uids:
+            print(f"[COVER-ASK] req {req['id']}: nema sačuvanog rasporeda za susednu smenu", flush=True)
+            return
+        if late:
+            text = f"kolega kasni **{minutes} min** na početak smene — da li možeš da **ostaneš duže** {minutes} min?"
+        else:
+            text = f"kolegi je potreban cover **{minutes} min** pred kraj smene — da li možeš da **uđeš ranije**?"
+        member = guild.get_member(uid)
+        payload = {
+            "models": models, "all_uids": all_uids, "text": text,
+            "req_uid": uid, "req_name": (member.display_name if member else ""), "req_channel": req.get("channel_id"),
+            "label": f"{'kasniji ulazak' if late else 'raniji izlazak'} {minutes} min, {iso} {shift}",
+        }
+        first_phase = "team" if (team_uids and not is_cover) else "all"
+        conn = _sched_db()
+        conn.execute("INSERT OR REPLACE INTO cover_round (req_id, phase, started_at, status, payload) VALUES (?,?,?,?,?)",
+                     (req["id"], first_phase, _local_now().isoformat(), "open", json.dumps(payload, ensure_ascii=False)))
+        conn.commit()
+        conn.close()
+        n = await _cover_send_asks(req["id"], team_uids if first_phase == "team" else all_uids, text, first_phase)
+        print(f"[COVER-ASK] req {req['id']}: faza {first_phase}, poslato {n}", flush=True)
+    except Exception as e:
+        print("[COVER-ASK] start fail:", e, flush=True)
+
+
+@tasks.loop(minutes=1)
+async def cover_ask_loop():
+    conn = _sched_db()
+    rows = conn.execute("SELECT req_id, started_at FROM cover_round WHERE status='open' AND phase='team'").fetchall()
+    conn.close()
+    now = _local_now()
+    for r in rows:
+        try:
+            st = datetime.fromisoformat(r["started_at"])
+            if (now.replace(tzinfo=None) - st.replace(tzinfo=None)).total_seconds() >= COVER_ASK_TEAM_WAIT_MIN * 60:
+                await _cover_ask_expand(r["req_id"])
+        except Exception as e:
+            print("[COVER-ASK] loop fail:", e, flush=True)
+
+
+@cover_ask_loop.before_loop
+async def _before_cover_ask():
+    await bot.wait_until_ready()
+
+
 class ReqDecisionView(discord.ui.View):
     """Persistentna dugmad za odobravanje zahteva (rade i posle restarta)."""
 
@@ -6771,6 +7074,8 @@ class ReqDecisionView(discord.ui.View):
                 detail += f"\n**Razlog:** {req['reason']}"
 
         await asyncio.to_thread(_req_set, req["id"], status="approved", decided_by=interaction.user.id)
+        if req.get("kind") == "cover":
+            asyncio.create_task(cover_ask_start(interaction.guild, req))
         await interaction.message.edit(
             content=interaction.message.content + f"\n\n✅ **Odobreno** — {interaction.user.mention}",
             view=None,
@@ -8004,6 +8309,8 @@ async def on_ready():
             dayoff_daily_ticket_loop.start()
         if not vuk_away_loop.is_running():
             vuk_away_loop.start()
+        if not cover_ask_loop.is_running():
+            cover_ask_loop.start()
         if not qc_compliance_loop.is_running():
             qc_compliance_loop.start()
             print("✅ Test timer task pokrenut")
@@ -8040,6 +8347,7 @@ async def _setup_hook():
     bot.add_view(TestReviewView())
     bot.add_view(ReqDecisionView())
     bot.add_view(VukAwayView())
+    bot.add_view(CoverAskView())
     bot.add_view(ShiftPickView())
     bot.add_view(TeamPickView())
     bot.add_view(TicketAnswerFullView())
