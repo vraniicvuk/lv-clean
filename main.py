@@ -6697,6 +6697,27 @@ async def _deny_outside_ticket(interaction):
 # ========== COVER ASK: posle odobrenog /reqcover pitaj kolege da uskoče ==========
 SHIFT_CYCLE = ["main", "graveyard", "afternoon"]   # main > grave > after > (sledeći dan) main
 COVER_ASK_TEAM_WAIT_MIN = 10
+# FIKSNI cover chatteri (uvek AFTERNOON, 4h). Ključ = deo imena (display/username, lowercase).
+COVER_FIXED = {
+    "stamen": {"shift": "afternoon", "start": 18, "end": 22, "prev": None, "next": "razor"},
+    "razor": {"shift": "afternoon", "start": 22, "end": 2, "prev": "stamen", "next": None},
+}
+
+
+def _cover_fixed_of(member):
+    if not member:
+        return None, None
+    nm = f"{member.display_name} {member.name}".lower()
+    for k, v in COVER_FIXED.items():
+        if k in nm:
+            return k, v
+    return None, None
+
+
+def _cover_member_ids(guild, key):
+    if not guild or not key:
+        return []
+    return [m.id for m in guild.members if not m.bot and key in f"{m.display_name} {m.name}".lower()]
 MONITOR_TAKEOVER_URL = os.getenv("MONITOR_TAKEOVER_URL", "")   # Bogijev monitor-bot: ?chatter=&token=
 MONITOR_TAKEOVER_TOKEN = os.getenv("MONITOR_TAKEOVER_TOKEN", "")
 
@@ -6946,6 +6967,29 @@ async def cover_ask_start(guild, req):
                 all_uids += pick["ids"]
                 if my_block and not is_cover and pick["kind"] == "team" and pick["num"] == my_block["targets"][my_idx]["num"]:
                     team_uids += pick["ids"]
+        # FIKSNI cover (stamen 18-22 / razor 22-02): rupa je u NJIHOVOM terminu, ne na početku/kraju cele smene
+        fkey, fx = _cover_fixed_of(guild.get_member(uid))
+        fixed_txt = None
+        if fx and fx["shift"] == shift:
+            partner = fx["prev"] if late else fx["next"]
+            try:
+                mins = int(minutes)
+            except Exception:
+                mins = 0
+            if late:
+                a = datetime(2000, 1, 1, fx["start"]); b = a + timedelta(minutes=mins)
+                win = f"{a.strftime('%H:%M')}–{b.strftime('%H:%M')}"
+            else:
+                b = datetime(2000, 1, 1, fx["end"]); a = b - timedelta(minutes=mins)
+                win = f"{a.strftime('%H:%M')}–{b.strftime('%H:%M')}"
+            same = [i for blk in (cur or []) for tt in blk["targets"] for i in tt["ids"]]
+            team_uids = _cover_member_ids(guild, partner) if partner else []
+            all_uids = team_uids + same
+            who = fkey
+            fixed_txt = (f"**{who}** ({fx['start']:02d}–{fx['end']:02d}h) treba cover **{win}** ({minutes} min) — "
+                         + (f"da li možeš da **ostaneš duže**?" if late and partner else
+                            f"da li možeš da **uđeš ranije**?" if (not late and partner) else
+                            "da li možeš da pokriješ njegove naloge?"))
         all_uids = [u for u in dict.fromkeys(all_uids) if u != uid]
         team_uids = [u for u in dict.fromkeys(team_uids) if u != uid]
         if not all_uids:
@@ -6955,13 +6999,15 @@ async def cover_ask_start(guild, req):
             text = f"kolega kasni **{minutes} min** na početak smene — da li možeš da **ostaneš duže** {minutes} min?"
         else:
             text = f"kolegi je potreban cover **{minutes} min** pred kraj smene — da li možeš da **uđeš ranije**?"
+        if fixed_txt:
+            text = fixed_txt
         member = guild.get_member(uid)
         payload = {
             "models": models, "all_uids": all_uids, "text": text,
             "req_uid": uid, "req_name": (member.display_name if member else ""), "req_channel": req.get("channel_id"),
             "label": f"{'kasniji ulazak' if late else 'raniji izlazak'} {minutes} min, {iso} {shift}",
         }
-        first_phase = "team" if (team_uids and not is_cover) else "all"
+        first_phase = "team" if (team_uids and (not is_cover or fixed_txt)) else "all"
         conn = _sched_db()
         conn.execute("INSERT OR REPLACE INTO cover_round (req_id, phase, started_at, status, payload) VALUES (?,?,?,?,?)",
                      (req["id"], first_phase, _local_now().isoformat(), "open", json.dumps(payload, ensure_ascii=False)))
