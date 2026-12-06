@@ -5753,6 +5753,68 @@ def _bc_wrap(handler):
     return wrapped
 
 
+# ---- COVER PONUDA (Bogi: /ticket_broadcast sa "/reqcover") → briše se kad se cover prihvati ----
+def _cover_offer_db():
+    conn = _db()
+    conn.execute("CREATE TABLE IF NOT EXISTS cover_offer (bid TEXT PRIMARY KEY, target TEXT, created_at TEXT, status TEXT DEFAULT 'open')")
+    return conn
+
+
+def _cover_offer_add(bid, target):
+    if not bid:
+        return
+    conn = _cover_offer_db()
+    conn.execute("INSERT OR REPLACE INTO cover_offer (bid, target, created_at, status) VALUES (?,?,?, 'open')",
+                 (bid, target, _local_now().isoformat()))
+    conn.commit()
+    conn.close()
+
+
+async def _cover_offer_take(shift):
+    """Ako postoji otvorena cover ponuda za tu smenu (ili 'all', <24h) → obriši njene poruke. Vraća True ako je bila."""
+    conn = _cover_offer_db()
+    rows = conn.execute("SELECT bid, target, created_at FROM cover_offer WHERE status='open' ORDER BY created_at").fetchall()
+    conn.close()
+    now = _local_now().replace(tzinfo=None)
+    hit = None
+    for r in rows:
+        try:
+            age = (now - datetime.fromisoformat(r["created_at"]).replace(tzinfo=None)).total_seconds()
+        except Exception:
+            age = 0
+        if age > 24 * 3600:
+            continue
+        if r["target"] in (shift, "all"):
+            hit = r
+            break
+    if not hit:
+        return False
+    conn = _cover_offer_db()
+    conn.execute("UPDATE cover_offer SET status='taken' WHERE bid=?", (hit["bid"],))
+    conn.commit()
+    conn.close()
+    c2 = _bc_db()
+    msgs = c2.execute("SELECT channel_id, msg_id FROM bc_msgs WHERE bid=?", (hit["bid"],)).fetchall()
+    c2.close()
+    n = 0
+    for m in msgs:
+        try:
+            ch = bot.get_channel(int(m["channel_id"])) or await bot.fetch_channel(int(m["channel_id"]))
+            await ch.get_partial_message(int(m["msg_id"])).delete()
+            n += 1
+        except discord.NotFound:
+            n += 1
+        except Exception as e:
+            print(f"[COVER-OFFER] delete fail: {e}", flush=True)
+        await asyncio.sleep(0.3)
+    c3 = _bc_db()
+    c3.execute("DELETE FROM bc_msgs WHERE bid=?", (hit["bid"],))
+    c3.commit()
+    c3.close()
+    print(f"[COVER-OFFER] {hit['bid']} ({hit['target']}) prihvaćena → obrisano {n} poruka", flush=True)
+    return True
+
+
 async def handle_bridge_withdraw(request):
     """POST /withdraw {token, broadcast_id} → briše sve Discord poruke tog slanja."""
     try:
@@ -5838,6 +5900,11 @@ async def handle_bridge_ticket_broadcast(request):
             if rest.strip():
                 text = rest.strip()
         body = f"<@&{role_id}>\n{text}"
+        if "reqcover" in text.lower():
+            try:
+                _cover_offer_add(_BC_SINK.get(), target)
+            except Exception as e:
+                print("[COVER-OFFER] add fail:", e, flush=True)
 
         async def _run():
             sent, failed = 0, []
@@ -7163,7 +7230,16 @@ class ReqDecisionView(discord.ui.View):
 
         await asyncio.to_thread(_req_set, req["id"], status="approved", decided_by=interaction.user.id)
         if req.get("kind") == "cover":
-            asyncio.create_task(cover_ask_start(interaction.guild, req))
+            async def _cover_after_approve(g, rq):
+                sh = (rq.get("shift") or "").lower()
+                sh = {"grave": "graveyard", "after": "afternoon"}.get(sh, sh)
+                try:
+                    if await _cover_offer_take(sh):
+                        return  # cover iz ponude — ne pitamo druge
+                except Exception as e:
+                    print("[COVER-OFFER] take fail:", e, flush=True)
+                await cover_ask_start(g, rq)
+            asyncio.create_task(_cover_after_approve(interaction.guild, req))
         await interaction.message.edit(
             content=interaction.message.content + f"\n\n✅ **Odobreno** — {interaction.user.mention}",
             view=None,
