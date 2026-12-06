@@ -1093,7 +1093,7 @@ class FarmModal(Modal, title="Farm unos"):
 
     async def on_submit(self, interaction: discord.Interaction):
         farm_roles = " ".join(
-            f"<@&{rid}>" for rid in [1410958063824801802, 1410962105749995591, 1474070997274464379]
+            f"<@&{rid}>" for rid in [1410958063824801802, 1474070997274464379]
         )
         lines = [
             f"**Novi farm unos** (by {self.opener.mention}):",
