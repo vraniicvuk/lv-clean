@@ -2653,7 +2653,7 @@ async def handle_role_pings_ack(request):
 # ========== VUK VAN RADNOG VREMENA — auto-odgovor + podsetnik ==========
 VUK_DISCORD_ID = 886983698321391667
 VUK_SUPER_ROLE_ID = 1410962105749995591
-VUK_WORK_HOURS = [(9, 14), (17, 22)]
+VUK_WORK_HOURS = [(10, 14), (17, 23)]  # od 06.12.2026
 VUK_AWAY_COOLDOWN_MIN = 30  # isti autor u istom kanalu ne dobija ponovo auto-odgovor 30 min
 _vuk_away_last = {}
 
