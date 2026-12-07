@@ -5815,6 +5815,114 @@ async def _cover_offer_take(shift):
     return True
 
 
+# ========== MODEL ONBOARD/LEFT (Bogijev monitor bot) → spisak na početku sledeće smene ==========
+MODEL_EVT_SHIFT_START = [(2, "main"), (10, "graveyard"), (18, "afternoon")]  # početak smene (Beograd)
+MODEL_EVT_CHANNEL = {"main": SCHEDULE_CHANNEL["main"], "graveyard": SCHEDULE_CHANNEL["grave"], "afternoon": SCHEDULE_CHANNEL["after"]}
+
+
+def _model_evt_db():
+    conn = _db()
+    conn.execute("CREATE TABLE IF NOT EXISTS model_events (id INTEGER PRIMARY KEY AUTOINCREMENT, model TEXT, action TEXT, "
+                 "at TEXT, received_at TEXT, posted INTEGER DEFAULT 0)")
+    return conn
+
+
+def _model_evt_parse_at(s):
+    s = (s or "").strip()
+    if not s:
+        return _local_now().replace(tzinfo=None)
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%d.%m.%Y %H:%M", "%d.%m.%Y. %H:%M"):
+        try:
+            return datetime.strptime(s[:19], fmt)
+        except Exception:
+            pass
+    try:
+        return datetime.fromisoformat(s).replace(tzinfo=None)
+    except Exception:
+        return None
+
+
+async def handle_model_event(request):
+    """POST /model_event {token, model, action: onboard|left, at: "YYYY-MM-DD HH:MM"}  (ili {token, events:[...]})"""
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not BRIDGE_TOKEN or data.get("token") != BRIDGE_TOKEN:
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    evs = data.get("events") if isinstance(data.get("events"), list) else [data]
+    saved, errors = 0, []
+    conn = _model_evt_db()
+    for e in evs:
+        model = str((e or {}).get("model") or "").strip()
+        act = str((e or {}).get("action") or "").strip().lower()
+        act = {"onboard": "onboard", "onboarded": "onboard", "on": "onboard", "joined": "onboard",
+               "left": "left", "leave": "left", "offboard": "left", "offboarded": "left", "off": "left"}.get(act)
+        at = _model_evt_parse_at((e or {}).get("at"))
+        if not model or not act or not at:
+            errors.append({"event": e, "error": "treba model, action (onboard|left), at (YYYY-MM-DD HH:MM)"})
+            continue
+        conn.execute("INSERT INTO model_events (model, action, at, received_at) VALUES (?,?,?,?)",
+                     (model[:100], act, at.isoformat(timespec="minutes"), _local_now().isoformat()))
+        saved += 1
+    conn.commit()
+    conn.close()
+    print(f"[MODEL-EVT] primljeno {saved}, greške {len(errors)}", flush=True)
+    return web.json_response({"ok": saved > 0 or not errors, "saved": saved, "errors": errors},
+                             status=200 if (saved or not errors) else 400)
+
+
+@tasks.loop(minutes=1)
+async def model_event_loop():
+    now = _local_now().replace(tzinfo=None)
+    slot = None
+    for hr, sh in MODEL_EVT_SHIFT_START:
+        if now.hour == hr:
+            slot = (now.replace(minute=0, second=0, microsecond=0), sh)
+    if not slot:
+        return
+    start, shift = slot
+    key = f"{start.isoformat()}|{shift}"
+    if get_state("model_evt_last") == key:
+        return
+    set_state("model_evt_last", key)
+    conn = _model_evt_db()
+    rows = conn.execute("SELECT id, model, action FROM model_events WHERE posted=0 AND at < ? ORDER BY at, id",
+                        (start.isoformat(timespec="minutes"),)).fetchall()
+    conn.close()
+    if not rows:
+        return
+    on = [r["model"] for r in rows if r["action"] == "onboard"]
+    left = [r["model"] for r in rows if r["action"] == "left"]
+    parts = []
+    if on:
+        parts.append("**ONBOARDED:**\n" + "\n".join(on))
+    if left:
+        parts.append("**LEFT:**\n" + "\n".join(left))
+    text = "\n\n".join(parts)
+    ch = bot.get_channel(MODEL_EVT_CHANNEL.get(shift))
+    if not ch:
+        print(f"[MODEL-EVT] nema kanala za {shift}", flush=True)
+        return
+    try:
+        for i in range(0, len(text), 1900):
+            await ch.send(text[i:i + 1900], allowed_mentions=discord.AllowedMentions.none())
+    except Exception as e:
+        print("[MODEL-EVT] send fail:", e, flush=True)
+        set_state("model_evt_last", "")
+        return
+    conn = _model_evt_db()
+    conn.executemany("UPDATE model_events SET posted=1 WHERE id=?", [(r["id"],) for r in rows])
+    conn.commit()
+    conn.close()
+    print(f"[MODEL-EVT] {shift}: {len(on)} on / {len(left)} left", flush=True)
+
+
+@model_event_loop.before_loop
+async def _before_model_event_loop():
+    await bot.wait_until_ready()
+
+
 async def handle_bridge_withdraw(request):
     """POST /withdraw {token, broadcast_id} → briše sve Discord poruke tog slanja."""
     try:
@@ -6054,6 +6162,7 @@ async def start_bridge_server():
     app.router.add_post("/announcement", _bc_wrap(handle_bridge_announcement))
     app.router.add_post("/ticket_broadcast", _bc_wrap(handle_bridge_ticket_broadcast))
     app.router.add_post("/withdraw", handle_bridge_withdraw)
+    app.router.add_post("/model_event", handle_model_event)
     app.router.add_get("/qc_inbox", handle_qc_inbox)
     app.router.add_post("/qc_inbox/ack", handle_qc_ack)
     app.router.add_get("/role_pings", handle_role_pings)
@@ -8548,6 +8657,8 @@ async def on_ready():
         if not off_day_reminder_loop.is_running():
             off_day_reminder_loop.start()
             print("✅ Off day reminder task pokrenut")
+        if not model_event_loop.is_running():
+            model_event_loop.start()
         if not farm_reminder_loop.is_running():
             farm_reminder_loop.start()
             print("✅ Farm reminder task pokrenut")
