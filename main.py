@@ -7106,6 +7106,9 @@ async def _before_cover_ask():
     await bot.wait_until_ready()
 
 
+_COVER_NO_ASK = set()  # req id-jevi odobreni dugmetom "Nađen cover" → bez cover-ask pitanja
+
+
 class ReqDecisionView(discord.ui.View):
     """Persistentna dugmad za odobravanje zahteva (rade i posle restarta)."""
 
@@ -7233,6 +7236,9 @@ class ReqDecisionView(discord.ui.View):
             async def _cover_after_approve(g, rq):
                 sh = (rq.get("shift") or "").lower()
                 sh = {"grave": "graveyard", "after": "afternoon"}.get(sh, sh)
+                if rq.get("id") in _COVER_NO_ASK:
+                    _COVER_NO_ASK.discard(rq.get("id"))
+                    return  # cover nađen po dogovoru — ne šalje se nikom
                 try:
                     if await _cover_offer_take(sh):
                         return  # cover iz ponude — ne pitamo druge
@@ -7298,10 +7304,28 @@ class ReqDecisionView(discord.ui.View):
                     pass
 
 
+class CoverReqDecisionView(ReqDecisionView):
+    """Cover zahtev: Odobri / Odbij + Nađen cover (po dogovoru, bez pitanja ostalima)."""
+
+    @discord.ui.button(label="Nađen cover (dogovor)", emoji="🤝", style=discord.ButtonStyle.primary, custom_id="lvreq_found")
+    async def found(self, interaction: discord.Interaction, button: discord.ui.Button):
+        req0 = await asyncio.to_thread(_req_get_by_msg, interaction.message.id)
+        if req0 and req0.get("kind") == "cover" and req0.get("status") == "pending":
+            _COVER_NO_ASK.add(req0["id"])
+        await self.approve.callback(interaction)
+        try:
+            if req0 and req0.get("status") == "pending":
+                await interaction.channel.send(f"🤝 Cover je nađen po dogovoru ({interaction.user.mention}) — ne šalje se ostalima.",
+                                               allowed_mentions=discord.AllowedMentions.none())
+        except Exception:
+            pass
+
+
 async def _post_request(interaction, req_id, text):
+    is_cover = "ZAHTEV ZA COVER" in (text or "")
     msg = await interaction.channel.send(
         text + f"\n\n<@&{REQ_MANAGER_ROLE_ID}> — odobri ili odbij:",
-        view=ReqDecisionView(),
+        view=CoverReqDecisionView() if is_cover else ReqDecisionView(),
         allowed_mentions=discord.AllowedMentions(users=False, roles=True, everyone=False),
     )
     await asyncio.to_thread(_req_set, req_id, msg_id=msg.id)
@@ -8554,6 +8578,7 @@ async def _setup_hook():
     bot.add_view(TestDoneView())
     bot.add_view(TestReviewView())
     bot.add_view(ReqDecisionView())
+    bot.add_view(CoverReqDecisionView())
     bot.add_view(VukAwayView())
     bot.add_view(CoverAskView())
     bot.add_view(ShiftPickView())
