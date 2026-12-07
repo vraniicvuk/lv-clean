@@ -7240,11 +7240,10 @@ class ReqDecisionView(discord.ui.View):
                     _COVER_NO_ASK.discard(rq.get("id"))
                     return  # cover nađen po dogovoru — ne šalje se nikom
                 try:
-                    if await _cover_offer_take(sh):
-                        return  # cover iz ponude — ne pitamo druge
+                    await _cover_offer_take(sh)
                 except Exception as e:
                     print("[COVER-OFFER] take fail:", e, flush=True)
-                await cover_ask_start(g, rq)
+                # cover-ask se više NE šalje automatski pri odobrenju — samo dugmetom "Pošalji upit"
             asyncio.create_task(_cover_after_approve(interaction.guild, req))
         await interaction.message.edit(
             content=interaction.message.content + f"\n\n✅ **Odobreno** — {interaction.user.mention}",
@@ -7306,6 +7305,33 @@ class ReqDecisionView(discord.ui.View):
 
 class CoverReqDecisionView(ReqDecisionView):
     """Cover zahtev: Odobri / Odbij + Nađen cover (po dogovoru, bez pitanja ostalima)."""
+
+    @discord.ui.button(label="Pošalji upit", emoji="📨", style=discord.ButtonStyle.secondary, custom_id="lvreq_ask")
+    async def ask(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not (any(r.id == REQ_MANAGER_ROLE_ID for r in getattr(interaction.user, "roles", [])) or _is_super(interaction.user)):
+            await interaction.response.send_message("❌ Samo manager rola.", ephemeral=True)
+            return
+        req = await asyncio.to_thread(_req_get_by_msg, interaction.message.id)
+        if not req or req.get("kind") != "cover" or req.get("status") != "pending":
+            await interaction.response.send_message("❌ Zahtev nije aktivan.", ephemeral=True)
+            return
+        conn = _sched_db()
+        done = conn.execute("SELECT 1 FROM cover_round WHERE req_id=?", (req["id"],)).fetchone()
+        conn.close()
+        if done:
+            await interaction.response.send_message("ℹ️ Upit za ovaj zahtev je već poslat.", ephemeral=True)
+            return
+        await interaction.response.send_message("📨 Šaljem upit sledećoj/prethodnoj smeni…", ephemeral=True)
+        await cover_ask_start(interaction.guild, req)
+        conn = _sched_db()
+        n = conn.execute("SELECT COUNT(*) AS c FROM cover_ask WHERE req_id=?", (req["id"],)).fetchone()["c"]
+        conn.close()
+        try:
+            await interaction.channel.send(f"📨 Upit za cover poslat ({interaction.user.mention}) — {n} tiketa." if n else
+                                           "⚠️ Upit nije poslat — nema sačuvanog rasporeda za susednu smenu.",
+                                           allowed_mentions=discord.AllowedMentions.none())
+        except Exception:
+            pass
 
     @discord.ui.button(label="Nađen cover (dogovor)", emoji="🤝", style=discord.ButtonStyle.primary, custom_id="lvreq_found")
     async def found(self, interaction: discord.Interaction, button: discord.ui.Button):
