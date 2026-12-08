@@ -5788,6 +5788,11 @@ async def _cover_offer_take(shift):
             hit = r
             break
     if not hit:
+        fresh = [r for r in rows if (now - datetime.fromisoformat(r["created_at"]).replace(tzinfo=None)).total_seconds() <= 24 * 3600]
+        if len(fresh) == 1:
+            hit = fresh[0]  # jedina otvorena ponuda — uzmi je i ako smena ne odgovara
+    print(f"[COVER-OFFER] take shift={shift} open={[(r['bid'], r['target']) for r in rows]} hit={hit['bid'] if hit else None}", flush=True)
+    if not hit:
         return False
     conn = _cover_offer_db()
     conn.execute("UPDATE cover_offer SET status='taken' WHERE bid=?", (hit["bid"],))
@@ -7345,9 +7350,7 @@ class ReqDecisionView(discord.ui.View):
             async def _cover_after_approve(g, rq):
                 sh = (rq.get("shift") or "").lower()
                 sh = {"grave": "graveyard", "after": "afternoon"}.get(sh, sh)
-                if rq.get("id") in _COVER_NO_ASK:
-                    _COVER_NO_ASK.discard(rq.get("id"))
-                    return  # cover nađen po dogovoru — ne šalje se nikom
+                _COVER_NO_ASK.discard(rq.get("id"))
                 try:
                     await _cover_offer_take(sh)
                 except Exception as e:
