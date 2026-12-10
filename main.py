@@ -76,6 +76,8 @@ SCHEDULE_CHANNEL = {
     "main": 1364850795215982634,
 }
 
+REQ_REMINDERS_ON = False  # podsetnici za off dan / cover (day-offs-overview) — isključeno 10.12.2026
+
 SR_WEEKDAYS = ["ponedeljak", "utorak", "sreda", "četvrtak", "petak", "subota", "nedelja"]
 
 # kome se taguje podsetnik za off dan
@@ -8657,7 +8659,8 @@ async def on_ready():
             cmds = await tree.sync()
             print(f"synced {len(cmds)} globalnih slash komandi")
         print(f"✅ logged in as {bot.user}")
-        if not off_day_reminder_loop.is_running():
+        # 10.12.2026: podsetnici za off/cover ISKLJUČENI (Vuk) — off_day_reminder, off_confirm_reminder, cover_reminder
+        if REQ_REMINDERS_ON and not off_day_reminder_loop.is_running():
             off_day_reminder_loop.start()
             print("✅ Off day reminder task pokrenut")
         if not model_event_loop.is_running():
@@ -8665,10 +8668,10 @@ async def on_ready():
         if not farm_reminder_loop.is_running():
             farm_reminder_loop.start()
             print("✅ Farm reminder task pokrenut")
-        if not off_confirm_reminder_loop.is_running():
+        if REQ_REMINDERS_ON and not off_confirm_reminder_loop.is_running():
             off_confirm_reminder_loop.start()
             print("✅ Off confirm reminder task pokrenut")
-        if not cover_reminder_loop.is_running():
+        if REQ_REMINDERS_ON and not cover_reminder_loop.is_running():
             cover_reminder_loop.start()
             print("✅ Cover reminder task pokrenut")
         if not test_timer_loop.is_running():
