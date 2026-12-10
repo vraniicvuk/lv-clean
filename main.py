@@ -77,6 +77,11 @@ SCHEDULE_CHANNEL = {
 }
 
 REQ_REMINDERS_ON = False  # podsetnici za off dan / cover (day-offs-overview) — isključeno 10.12.2026
+OVERVIEW_POSTS_ON = False  # sve poruke u day-offs-overview (zahtev/odobren/override) — isključeno 10.12.2026; tag u tiketu ostaje
+
+
+def _ov_channel():
+    return bot.get_channel(OFF_DAY_CHANNEL_ID) if OVERVIEW_POSTS_ON else None
 
 SR_WEEKDAYS = ["ponedeljak", "utorak", "sreda", "četvrtak", "petak", "subota", "nedelja"]
 
@@ -4609,7 +4614,7 @@ async def book_off_days(interaction, start_date, end_date, shift):
             f"{days[0].strftime('%d.%m.%Y')} → {days[-1].strftime('%d.%m.%Y')} ({len(days)} dana)"
         )
 
-    channel = bot.get_channel(OFF_DAY_CHANNEL_ID)
+    channel = _ov_channel()
     if channel:
         try:
             await channel.send(
@@ -4818,7 +4823,7 @@ async def shiftchange(interaction: discord.Interaction, sa_kim: discord.Member, 
         f"Ti: {partner_shift} → **{my_shift}** | {interaction.user.display_name}: {my_shift} → **{partner_shift}**{note_txt}\n"
         f"Čeka odobrenje menadžera (zahtev je u tiketu {interaction.channel.mention}).",
     )
-    ov = bot.get_channel(OFF_DAY_CHANNEL_ID)
+    ov = _ov_channel()
     if ov:
         try:
             await ov.send(
@@ -4888,7 +4893,7 @@ async def shiftswap(interaction: discord.Interaction, datum: str, nova_smena: ap
         f"📴 **Off tog dana u {to_shift}** (smena u koju ide): {_offs(to_shift)}\n"
         f"Odobrava supervisor ili manager.",
     )
-    ov = bot.get_channel(OFF_DAY_CHANNEL_ID)
+    ov = _ov_channel()
     if ov:
         try:
             await ov.send(
@@ -5004,7 +5009,7 @@ async def approvedoff(interaction: discord.Interaction, ceter: discord.Member, d
     })
     save_off_days()
 
-    channel = bot.get_channel(OFF_DAY_CHANNEL_ID)
+    channel = _ov_channel()
     if channel:
         try:
             await channel.send(
@@ -5099,7 +5104,7 @@ async def approvedmultioff(interaction: discord.Interaction, ceter: discord.Memb
         else f"{added[0].strftime('%d.%m.%Y')} ({SR_WEEKDAYS[added[0].weekday()]})"
     )
 
-    channel = bot.get_channel(OFF_DAY_CHANNEL_ID)
+    channel = _ov_channel()
     if channel and added:
         try:
             await channel.send(
@@ -5467,7 +5472,7 @@ async def off_day_reminder_loop():
     today_iso = now.date().isoformat()
     if get_state("last_off_reminder_date") == today_iso:
         return
-    channel = bot.get_channel(OFF_DAY_CHANNEL_ID)
+    channel = _ov_channel()
     if not channel:
         return
 
@@ -5619,7 +5624,7 @@ async def cover_reminder_loop():
             continue
         if due_d <= today:
             manager_id = e.get("approved_by")
-            channel = bot.get_channel(OFF_DAY_CHANNEL_ID)
+            channel = _ov_channel()
             if manager_id and channel:
                 try:
                     await channel.send(
@@ -7370,7 +7375,7 @@ class ReqDecisionView(discord.ui.View):
             )
         except Exception:
             pass
-        channel = bot.get_channel(OFF_DAY_CHANNEL_ID)
+        channel = _ov_channel()
         if channel:
             try:
                 await channel.send(
@@ -7408,7 +7413,7 @@ class ReqDecisionView(discord.ui.View):
                     interaction.guild, pid,
                     f"❌ <@{pid}> — zamena smene sa <@{req['user_id']}> za {req['date']} je **odbijena**.",
                 )
-            ov = bot.get_channel(OFF_DAY_CHANNEL_ID)
+            ov = _ov_channel()
             if ov:
                 try:
                     await ov.send(f"❌ SHIFT CHANGE <@{req['user_id']}> ⇄ <@{pid}> ({req['date']}) — odbijeno.",
