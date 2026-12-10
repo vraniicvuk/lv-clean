@@ -6174,6 +6174,9 @@ async def start_bridge_server():
     app.router.add_post("/announcement", _bc_wrap(handle_bridge_announcement))
     app.router.add_post("/ticket_broadcast", _bc_wrap(handle_bridge_ticket_broadcast))
     app.router.add_post("/withdraw", handle_bridge_withdraw)
+    app.router.add_get("/newmembers", handle_newmembers)
+    app.router.add_post("/newmembers", handle_newmembers)
+    app.router.add_post("/newhire", handle_newhire)
     app.router.add_post("/model_event", handle_model_event)
     app.router.add_get("/qc_inbox", handle_qc_inbox)
     app.router.add_post("/qc_inbox/ack", handle_qc_ack)
@@ -7920,6 +7923,179 @@ async def handle_qcteam(request):
             print("[QCTEAM] fail:", team, e, flush=True)
             results.append({"team": team, "ok": False, "error": f"{type(e).__name__}"})
     return web.json_response({"ok": True, "results": results})
+
+
+# ========== Bogy onboarding: /newmembers + /newhire ==========
+_NH_TEAM_ROLES = {f"team {i}" for i in range(1, 14)} | {"cover team"}
+
+
+async def handle_newmembers(request):
+    """GET/POST /newmembers?token=&days=2&no_team_role=true → {"members":[{id,name,username,joined_at}]}"""
+    data = {}
+    if request.method == "POST":
+        try:
+            data = await request.json()
+        except Exception:
+            data = {}
+    if not _qc_token_ok(request, data):
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    guild = bot.get_guild(int(GUILD_ID)) if GUILD_ID else None
+    if not guild:
+        return web.json_response({"ok": False, "error": "guild not found"}, status=500)
+    q = lambda k, d=None: data.get(k, request.query.get(k, d))
+    try:
+        days = float(q("days", 2))
+    except Exception:
+        days = 2
+    no_team = str(q("no_team_role", "true")).lower() not in ("0", "false", "no")
+    cutoff = discord.utils.utcnow() - timedelta(days=days)
+    out = []
+    for m in guild.members:
+        if m.bot or not m.joined_at or m.joined_at < cutoff:
+            continue
+        if no_team and any(r.name.strip().lower() in _NH_TEAM_ROLES for r in m.roles):
+            continue
+        out.append({"id": str(m.id), "name": m.display_name, "username": m.name, "joined_at": m.joined_at.isoformat()})
+    out.sort(key=lambda x: x["joined_at"], reverse=True)
+    return web.json_response({"ok": True, "members": out})
+
+
+async def handle_newhire(request):
+    """POST /newhire {token, dry, discord_id, nickname, team_role, shift_role, qc_role_id, qc_category, ticket_category, ticket_message}"""
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not _qc_token_ok(request, data):
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    guild = bot.get_guild(int(GUILD_ID)) if GUILD_ID else None
+    if not guild:
+        return web.json_response({"ok": False, "error": "guild not found"}, status=500)
+    dry = str(data.get("dry", False)).lower() in ("1", "true", "yes")
+    try:
+        uid = int(data.get("discord_id"))
+        member = await ensure_member(guild, uid)
+    except Exception:
+        member = None
+    if not member:
+        return web.json_response({"ok": False, "error": "chatter nije na serveru"}, status=404)
+    res = {}
+    nick = str(data.get("nickname") or "").strip()
+
+    # 1) nadimak
+    try:
+        if not nick:
+            res["nickname"] = {"ok": False, "error": "nema nickname"}
+        elif dry:
+            res["nickname"] = {"ok": True, "dry": f"{member.display_name} → {nick}"}
+        else:
+            if member.nick != nick:
+                await member.edit(nick=nick[:32], reason="newhire")
+            res["nickname"] = {"ok": True}
+    except discord.Forbidden:
+        res["nickname"] = {"ok": False, "error": "bot nema pravo (Manage Nicknames / rola iznad bota)"}
+    except Exception as e:
+        res["nickname"] = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    # 2) role (po imenu, kao /roles)
+    try:
+        by_name = {r.name.strip().lower(): r for r in guild.roles}
+        want = [str(data.get("team_role") or ""), str(data.get("shift_role") or "")]
+        roles, miss = [], []
+        for n in want:
+            k = n.strip().lower()
+            if not k:
+                miss.append("prazno ime role")
+            elif k not in ALLOWED_RT_ROLES:
+                miss.append(f"{n} (nije dozvoljena)")
+            elif k not in by_name:
+                miss.append(f"{n} (nema role)")
+            elif not can_touch_role(guild.me, by_name[k]):
+                miss.append(f"{n} (bot nema pravo)")
+            else:
+                roles.append(by_name[k])
+        if miss:
+            res["roles"] = {"ok": False, "error": ", ".join(miss)}
+        elif dry:
+            res["roles"] = {"ok": True, "dry": [r.name for r in roles]}
+        else:
+            await member.add_roles(*roles, reason="newhire")
+            res["roles"] = {"ok": True}
+    except Exception as e:
+        res["roles"] = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    # 3) privatni QC kanal
+    try:
+        cat = guild.get_channel(int(data.get("qc_category") or 0))
+        qc_role = guild.get_role(int(data.get("qc_role_id") or 0))
+        base = nick or member.display_name
+        ch_name = "qc-" + (re.sub(r"[^a-z0-9]+", "-", base.lower()).strip("-") or str(uid))
+        if not isinstance(cat, discord.CategoryChannel):
+            res["qc"] = {"ok": False, "error": "qc_category ne postoji"}
+        elif not qc_role:
+            res["qc"] = {"ok": False, "error": "qc_role_id ne postoji"}
+        else:
+            existing = [c for c in cat.text_channels
+                        if any(not isinstance(tg, discord.Role) and tg.id == uid for tg in c.overwrites)]
+            if existing:
+                res["qc"] = {"ok": True, "channel": existing[0].name, "note": "već postoji"}
+            elif dry:
+                res["qc"] = {"ok": True, "channel": ch_name, "dry": f"kreiraću #{ch_name} u {cat.name}"}
+            else:
+                ow = {
+                    guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                    member: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, attach_files=True),
+                    guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True),
+                    qc_role: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True),
+                }
+                ch = await guild.create_text_channel(ch_name, category=cat, overwrites=ow, reason="newhire QC kanal")
+                res["qc"] = {"ok": True, "channel": ch.name}
+    except discord.Forbidden:
+        res["qc"] = {"ok": False, "error": "bot nema pravo (Manage Channels)"}
+    except Exception as e:
+        res["qc"] = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    # 4) tiket → ticket_category (bez sync) + 5) poruka
+    tch = None
+    try:
+        tcat = guild.get_channel(int(data.get("ticket_category") or 0))
+        found = [c for c in guild.text_channels
+                 if c.name.lower().startswith(("ticket-", "tiket-"))
+                 and any(not isinstance(tg, discord.Role) and tg.id == uid for tg in c.overwrites)]
+        if not isinstance(tcat, discord.CategoryChannel):
+            res["ticket"] = {"ok": False, "error": "ticket_category ne postoji"}
+        elif not found:
+            res["ticket"] = {"ok": False, "error": "nema tiket kanal"}
+        elif len(found) > 1:
+            res["ticket"] = {"ok": False, "error": "vise tiket kanala: " + ", ".join("#" + c.name for c in found)}
+        else:
+            tch = found[0]
+            if dry:
+                res["ticket"] = {"ok": True, "channel": tch.name, "dry": f"premestiću u {tcat.name}"}
+            else:
+                if tch.category_id != tcat.id:
+                    await tch.edit(category=tcat, sync_permissions=False, reason="newhire")
+                res["ticket"] = {"ok": True, "channel": tch.name}
+    except discord.Forbidden:
+        res["ticket"] = {"ok": False, "error": "bot nema pravo (Manage Channels)"}
+    except Exception as e:
+        res["ticket"] = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    try:
+        msg = str(data.get("ticket_message") or "").strip()
+        if not msg:
+            res["message"] = {"ok": False, "error": "prazan ticket_message"}
+        elif not tch:
+            res["message"] = {"ok": False, "error": "nema tiket kanala"}
+        elif dry:
+            res["message"] = {"ok": True, "dry": f"poslaću {len(msg)} karaktera u #{tch.name}"}
+        else:
+            for i in range(0, len(msg), 1900):
+                await tch.send(msg[i:i + 1900], allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+            res["message"] = {"ok": True}
+    except Exception as e:
+        res["message"] = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+    print(f"[NEWHIRE] {uid} dry={dry} {res}", flush=True)
+    return web.json_response({"ok": True, "dry": dry, "results": res})
 
 
 async def _qcmove_ticket(guild, mv, ime):
