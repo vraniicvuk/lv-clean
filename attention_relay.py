@@ -22,6 +22,11 @@ MCP_TOKEN = os.getenv("MCP_TOKEN", "").strip()
 
 _state = {"generated": None, "received": None, "items": [], "tasks": [], "work_hours": None}
 _pending_acks = set()
+_groups = {}          # group_log.id -> poruka (od lv-tg); čuva se GROUP_KEEP_H
+GROUP_KEEP_H = 48
+ACK_WORDS = ("forward", "fwd", "let the chatters know", "let them know", "noted", "on it", "done", "fixed",
+             "handled", "resolved", "taking care", "checking", "will check", "sent to", "passed",
+             "prosleđ", "prosled", "rešeno", "reseno", "sređeno", "sredjeno", "radim", "proveravam", "javljam")
 
 
 def _fmt(ts):
@@ -81,6 +86,86 @@ def tool_get_digest(args):
             "open": opened, "closed": closed, "uradi_tasks": tasks}
 
 
+def _prune_groups(now):
+    cut = now - GROUP_KEEP_H * 3600
+    for k in [k for k, v in _groups.items() if (v.get("ts") or 0) < cut]:
+        _groups.pop(k, None)
+
+
+def tool_list_groups(args):
+    now = time.time()
+    hours = float(args.get("since_hours") or 24)
+    cut = now - hours * 3600
+    agg = {}
+    for v in _groups.values():
+        if (v.get("ts") or 0) < cut:
+            continue
+        g = agg.setdefault(v["chat_id"], {"chat_id": v["chat_id"], "chat": v.get("chat"), "messages": 0,
+                                          "vuk_messages": 0, "media": 0, "last": 0})
+        g["messages"] += 1
+        g["vuk_messages"] += v.get("is_vuk") or 0
+        g["media"] += 1 if v.get("media") else 0
+        g["last"] = max(g["last"], v.get("ts") or 0)
+    out = sorted(agg.values(), key=lambda g: -g["last"])
+    for g in out:
+        g["last_message"] = _fmt(g.pop("last"))
+    return {**_meta(now), "since_hours": hours, "groups": out,
+            "note": "Vidi se samo ono iz grupa u kojima je bot član, poslednjih %dh." % GROUP_KEEP_H}
+
+
+def tool_get_group_activity(args):
+    """Poruke iz grupa sa oznakama: ko je odgovorio, ima li potvrde (forwarded/noted...), koliko dugo stoji."""
+    now = time.time()
+    hours = min(float(args.get("since_hours") or 6), GROUP_KEEP_H)
+    cut = now - hours * 3600
+    chat = str(args.get("chat") or "").strip().lower()
+    only_open = bool(args.get("only_unanswered"))
+    limit = int(args.get("limit") or 300)
+    msgs = sorted((v for v in _groups.values() if (v.get("ts") or 0) >= cut), key=lambda v: v["id"])
+    if chat:
+        msgs = [m for m in msgs if chat in (m.get("chat") or "").lower() or chat == str(m.get("chat_id"))]
+    by_chat = {}
+    for m in msgs:
+        by_chat.setdefault(m["chat_id"], []).append(m)
+    out = []
+    for cid, lst in by_chat.items():
+        replies = {}
+        for m in lst:
+            if m.get("reply_to"):
+                replies.setdefault(m["reply_to"], []).append(m)
+        for i, m in enumerate(lst):
+            rs = [r for r in replies.get(m["msg_id"], []) if r.get("from_id") != m.get("from_id")]
+            # kasnije poruke drugih (u roku od 60 min) koje NISU odgovor na neku drugu poruku
+            later = [x for x in lst[i + 1:i + 30] if x.get("from_id") != m.get("from_id")
+                     and (x.get("ts") or 0) - (m.get("ts") or 0) <= 3600
+                     and (not x.get("reply_to") or x.get("reply_to") == m.get("msg_id"))]
+            ack_txt = [r for r in rs + later if any(w in (r.get("text") or "").lower() for w in ACK_WORDS)]
+            item = {
+                "id": m["id"], "chat": m.get("chat"), "from": m.get("from"),
+                "is_vuk": bool(m.get("is_vuk")), "is_bot": bool(m.get("is_bot")),
+                "time": _fmt(m.get("ts")), "age_min": int((now - (m.get("ts") or now)) // 60),
+                "text": m.get("text"), "media": m.get("media"), "link": m.get("link"),
+                "reply_to_msg": m.get("reply_to"),
+                "direct_replies": [{"from": r.get("from"), "text": (r.get("text") or "")[:150], "is_vuk": bool(r.get("is_vuk"))} for r in rs[:5]],
+                "vuk_replied": any(r.get("is_vuk") for r in rs),
+                "ack_found": bool(ack_txt),
+                "ack_by": ack_txt[0].get("from") if ack_txt else None,
+                "others_wrote_after_60min": len(later),
+            }
+            is_ack_itself = any(w in (m.get("text") or "").lower() for w in ACK_WORDS)
+            item["no_response"] = not rs and not ack_txt and not is_ack_itself
+            if only_open and not (item["no_response"] and not item["is_vuk"] and not item["is_bot"]):
+                continue
+            out.append(item)
+    out.sort(key=lambda x: x["id"])
+    truncated = len(out) > limit
+    return {**_meta(now), "since_hours": hours, "count": len(out), "truncated": truncated,
+            "messages": out[-limit:],
+            "how_to_read": "no_response=true: niko nije odgovorio (reply) niti napisao potvrdu tipa forwarded/noted/"
+                           "let the chatters know u sat posle. media='screenshot/slika' = poslat screenshot (sadržaj slike "
+                           "se ne vidi, samo caption). Procenu da li je nesporazum rešen donosi Claude iz konteksta."}
+
+
 def tool_ack(args):
     ids = args.get("ids") or ([args["id"]] if "id" in args else [])
     open_ids = {i.get("id") for i in _state["items"] if i.get("status") == "open"}
@@ -116,6 +201,21 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "since_hours": {"type": "number", "description": "Koliko sati unazad (default 12, max 48)."}}},
      "annotations": {"readOnlyHint": True}, "fn": tool_get_digest},
+    {"name": "list_groups",
+     "description": "Spisak Telegram grupa u kojima je bot član, sa brojem poruka i poslednjom aktivnošću.",
+     "inputSchema": {"type": "object", "properties": {
+         "since_hours": {"type": "number", "description": "Period (default 24, max 48)."}}},
+     "annotations": {"readOnlyHint": True}, "fn": tool_list_groups},
+    {"name": "get_group_activity",
+     "description": "Poruke iz grupa (ceo tok, ne samo tagovi) sa oznakama: direktni odgovori, da li je Vuk odgovorio, "
+                    "da li postoji potvrda (forwarded / noted / let the chatters know...), screenshot, koliko dugo stoji. "
+                    "Koristi za nalaženje nesporazuma i problema na koje niko nije reagovao.",
+     "inputSchema": {"type": "object", "properties": {
+         "since_hours": {"type": "number", "description": "Koliko sati unazad (default 6, max 48)."},
+         "chat": {"type": "string", "description": "Deo imena grupe ili chat_id (opciono)."},
+         "only_unanswered": {"type": "boolean", "description": "Samo poruke drugih ljudi bez ikakvog odgovora/potvrde."},
+         "limit": {"type": "integer", "description": "Max poruka (default 300, najnovije)."}}},
+     "annotations": {"readOnlyHint": True}, "fn": tool_get_group_activity},
     {"name": "ack",
      "description": "Zatvori stavke (kad Vuk kaže da je rešeno ili da se ignoriše). Ne šalje nikakvu poruku. "
                     "!uradi zadaci se ovde ne zatvaraju.",
@@ -202,10 +302,15 @@ def register(app, web, bridge_token_ok):
         # acks koje lv-tg potvrdi da je primenio sklanjamo iz reda
         for n in data.get("applied_acks") or []:
             _pending_acks.discard(n)
+        for g in data.get("group_msgs") or []:
+            if isinstance(g, dict) and g.get("id") is not None:
+                _groups[int(g["id"])] = g
+        _prune_groups(time.time())
         _state.update(generated=data.get("generated"), received=time.time(),
                       items=data.get("items") or [], tasks=data.get("tasks") or [],
                       work_hours=data.get("work_hours"))
-        return web.json_response({"ok": True, "acks": sorted(_pending_acks)})
+        return web.json_response({"ok": True, "acks": sorted(_pending_acks),
+                                  "group_cursor": max(_groups) if _groups else 0})
 
     app.router.add_route("*", "/mcp/{token}", mcp)
     app.router.add_route("*", "/mcp", mcp)
