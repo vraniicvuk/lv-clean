@@ -6192,6 +6192,8 @@ async def start_bridge_server():
     app.router.add_post("/qcleave", handle_qcleave)
     app.router.add_post("/qcteam", handle_qcteam)
     app.router.add_get("/reassigns_xlsx", handle_reassigns_xlsx)
+    import attention_relay  # Claude Duet MCP (podaci stižu od lv-tg)
+    attention_relay.register(app, web, _qc_token_ok)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", BRIDGE_PORT)
