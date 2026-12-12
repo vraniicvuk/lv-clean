@@ -1144,6 +1144,16 @@ class FarmModal(Modal, title="Farm unos"):
             print("[FARM] role ping fail:", e)
 
 
+CRM_TEST_URL = "https://claude.ai/artifact/UVwVypVXb5bNnfdiacZ5HN"
+
+
+@tree.command(name="crmtest", description="Otvori CRM test stranicu", guild=GUILD_OBJ)
+async def crmtest(interaction: discord.Interaction):
+    view = discord.ui.View()
+    view.add_item(discord.ui.Button(label="Otvori CRM test", emoji="🧪", url=CRM_TEST_URL))
+    await interaction.response.send_message("🧪 CRM test — klikni dugme ispod:", view=view, ephemeral=True)
+
+
 @tree.command(name="farm", description="Otvori formu za farm unos", guild=GUILD_OBJ)
 async def farm(interaction: discord.Interaction):
     await interaction.response.send_modal(FarmModal(opener=interaction.user))
@@ -8821,6 +8831,7 @@ CHELP_TEXT = (
     "`/reassign` — samo za zaostale reassignove iz novembra (za nove datume više ne radi)\n"
     "`/tipreassign` — prijava reassign TIPA, isto kao /reassign (samo u reassign kanalima)\n"
     "`/farm` — forma za farm unos\n"
+    "`/crmtest` — link za CRM test\n"
     "`/test` — pokreće test (45 min, radi se odmah)\n"
     "`/chelp` — ova lista (Telegram: `!chelp`)"
 )
