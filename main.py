@@ -8684,6 +8684,17 @@ def build_free_days_text(today):
 DAYOFF_WEEKLY_ENABLED = False  # zamenjeno dnevnim obaveštenjem u tikete (dayoff_daily_ticket_loop)
 
 # ========== slobodno mesto za off SUTRA — svaki dan u 14h, u tikete članova te smene ==========
+def _dayoff_msgs_db():
+    c_ = _db()
+    c_.execute("CREATE TABLE IF NOT EXISTS dayoff_msgs (channel_id INTEGER, msg_id INTEGER, delete_at TEXT)")
+    cols = {r[1] for r in c_.execute("PRAGMA table_info(dayoff_msgs)").fetchall()}
+    if "shift" not in cols:
+        c_.execute("ALTER TABLE dayoff_msgs ADD COLUMN shift TEXT")
+    if "off_date" not in cols:
+        c_.execute("ALTER TABLE dayoff_msgs ADD COLUMN off_date TEXT")
+    return c_
+
+
 DAYOFF_DAILY_HOUR = 14
 DAYOFF_DAILY_DEADLINE = {"main": "19:00", "afternoon": "21:00", "graveyard": None}  # do kada javljaju (danas)
 
@@ -8722,10 +8733,9 @@ async def _dayoff_send_shift(guild, code, label, tomorrow, manual_by=None):
             )
             sent += 1
             try:
-                c_ = _db()
-                c_.execute("CREATE TABLE IF NOT EXISTS dayoff_msgs (channel_id INTEGER, msg_id INTEGER, delete_at TEXT)")
-                c_.execute("INSERT INTO dayoff_msgs (channel_id, msg_id, delete_at) VALUES (?,?,?)",
-                           (ch.id, sent_msg.id, delete_at.isoformat()))
+                c_ = _dayoff_msgs_db()
+                c_.execute("INSERT INTO dayoff_msgs (channel_id, msg_id, delete_at, shift, off_date) VALUES (?,?,?,?,?)",
+                           (ch.id, sent_msg.id, delete_at.isoformat(), code, t_iso))
                 c_.commit()
                 c_.close()
             except Exception as e:
@@ -8787,12 +8797,20 @@ async def offnotify(interaction: discord.Interaction, smena: app_commands.Choice
 
 @tasks.loop(minutes=1)
 async def dayoff_msg_cleanup_loop():
-    """Briše poruke 'slobodno mesto za off' kad prođe rok (npr. 21:00 za after)."""
+    """Briše poruke 'slobodno mesto za off' kad prođe rok (npr. 21:00 za after) ILI kad se mesto popuni."""
     now = _local_now().replace(tzinfo=None)
-    conn = _db()
-    conn.execute("CREATE TABLE IF NOT EXISTS dayoff_msgs (channel_id INTEGER, msg_id INTEGER, delete_at TEXT)")
+    conn = _dayoff_msgs_db()
     rows = conn.execute("SELECT rowid, channel_id, msg_id FROM dayoff_msgs WHERE delete_at<=?", (now.isoformat(),)).fetchall()
+    pending = conn.execute("SELECT rowid, channel_id, msg_id, shift, off_date FROM dayoff_msgs "
+                           "WHERE delete_at>? AND shift IS NOT NULL AND off_date IS NOT NULL", (now.isoformat(),)).fetchall()
     conn.close()
+    full_cache = {}
+    for r in pending:
+        sh = r["shift"]
+        if sh not in full_cache:
+            full_cache[sh] = {d.isoformat() for d in taken_dates_for_shift(sh)}
+        if r["off_date"] in full_cache[sh]:
+            rows.append(r)  # mesto popunjeno (kolege uzele off) → briši odmah
     for r in rows:
         try:
             ch = bot.get_channel(int(r["channel_id"]))
