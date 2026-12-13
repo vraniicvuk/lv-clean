@@ -3383,7 +3383,8 @@ class ReassignActionsView(discord.ui.View):
 
     @discord.ui.button(label="➕ Dodaj još", style=discord.ButtonStyle.secondary)
     async def add_fan(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(AddFanModal())
+        _d = pending_reassigns.get(interaction.user.id) or {}
+        await interaction.response.send_modal(AddFanModal(kind=_d.get("kind", "sale")))
 
     @discord.ui.button(label="✅ Završi", style=discord.ButtonStyle.success)
     async def finish(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -3430,6 +3431,28 @@ class ReassignActionsView(discord.ui.View):
         await interaction.edit_original_response(content="✅ Reassign poslat.", view=None)
 
 
+TIP_SHORT_NAME_MAX = 3  # tip: ime fana 1–3 slova → obavezan i fanov @
+TIP_HANDLE_HINT = "Klikni na fanovo ime u četu i kopiraj njegov @ koji stoji pored imena."
+
+
+def _tip_fan_check(name, handle):
+    """Vraća (fan_label, err). Za kratko ime (1–3 slova) traži @ fana."""
+    name = (name or "").strip()
+    handle = (handle or "").strip().lstrip("@").strip()
+    if len(name.replace(" ", "")) <= TIP_SHORT_NAME_MAX:
+        if not handle:
+            return None, (f"❌ Ime fana `{name}` je prekratko (1–{TIP_SHORT_NAME_MAX} slova) — upiši i fanov **@**.\n"
+                          f"💡 {TIP_HANDLE_HINT}")
+        if " " in handle or len(handle) < 2:
+            return None, f"❌ `@{handle}` ne izgleda kao fanov @. 💡 {TIP_HANDLE_HINT}"
+    return (f"{name} (@{handle})" if handle else name), None
+
+
+def _tip_handle_input():
+    return TextInput(label="Fan's @ (obavezno ako je ime 1–3 slova)", required=False, max_length=100,
+                     placeholder="klikni na ime fana u četu → kopiraj @ pored imena")
+
+
 class ReassignModal(Modal, title="Reassign unos"):
     def __init__(self, model, date, kind="sale"):
         super().__init__(timeout=None, title=("Tip reassign unos" if kind == "tip" else "Reassign unos"))
@@ -3439,17 +3462,25 @@ class ReassignModal(Modal, title="Reassign unos"):
         self.fan = TextInput(label="Fan's name (ne @)", required=True, max_length=100)
         self.sale = TextInput(label=("Tip ($)" if kind == "tip" else "Sale ($)"), required=True, max_length=20)
         self.add_item(self.fan)
+        self.handle = _tip_handle_input() if kind == "tip" else None
+        if self.handle:
+            self.add_item(self.handle)
         self.add_item(self.sale)
 
     async def on_submit(self, interaction: discord.Interaction):
         _, err = _validate_sale(self.sale.value)
         if err:
             return await interaction.response.send_message(err, ephemeral=True)
+        fan_label = self.fan.value.strip()
+        if self.kind == "tip":
+            fan_label, err = _tip_fan_check(self.fan.value, self.handle.value if self.handle else "")
+            if err:
+                return await interaction.response.send_message(err, ephemeral=True)
         data = {
             "model": self.model,
             "date": self.date,
             "reassign_to": interaction.user.display_name,
-            "fans": [(self.fan.value.strip(), self.sale.value.strip())],
+            "fans": [(fan_label, self.sale.value.strip())],
             "kind": self.kind,
         }
         pending_reassigns[interaction.user.id] = data
@@ -3463,11 +3494,15 @@ class ReassignModal(Modal, title="Reassign unos"):
 
 
 class AddFanModal(Modal, title="Dodaj fan-a"):
-    def __init__(self):
+    def __init__(self, kind="sale"):
         super().__init__(timeout=None)
+        self.kind = kind
         self.fan = TextInput(label="Fan's name (ne @)", required=True, max_length=100)
-        self.sale = TextInput(label="Sale ($)", required=True, max_length=20)
+        self.sale = TextInput(label=("Tip ($)" if kind == "tip" else "Sale ($)"), required=True, max_length=20)
         self.add_item(self.fan)
+        self.handle = _tip_handle_input() if kind == "tip" else None
+        if self.handle:
+            self.add_item(self.handle)
         self.add_item(self.sale)
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -3479,6 +3514,10 @@ class AddFanModal(Modal, title="Dodaj fan-a"):
         if err:
             return await interaction.response.send_message(err, ephemeral=True)
         fan_name = self.fan.value.strip()
+        if data.get("kind") == "tip":
+            fan_name, err = _tip_fan_check(self.fan.value, self.handle.value if self.handle else "")
+            if err:
+                return await interaction.response.send_message(err, ephemeral=True)
         if any((n or "").strip().lower() == fan_name.lower() for n, _ in data["fans"]):
             return await interaction.response.send_message(
                 f"❌ Fan `{fan_name}` je već unet u ovaj reassign. Ako su dve različite osobe, dodaj nešto u ime (npr. `{fan_name} 2`).",
