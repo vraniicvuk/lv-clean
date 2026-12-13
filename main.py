@@ -1147,11 +1147,78 @@ class FarmModal(Modal, title="Farm unos"):
 CRM_TEST_URL = "https://claude.ai/artifact/UVwVypVXb5bNnfdiacZ5HN"
 
 
-@tree.command(name="crmtest", description="Otvori CRM test stranicu", guild=GUILD_OBJ)
-async def crmtest(interaction: discord.Interaction):
+def _crm_db():
+    c_ = _db()
+    c_.execute("CREATE TABLE IF NOT EXISTS crmtest_log (user_id INTEGER PRIMARY KEY, name TEXT, first_at TEXT, last_at TEXT, n INTEGER DEFAULT 0)")
+    return c_
+
+
+def _crm_log(user):
+    now = _local_now().isoformat()
+    c_ = _crm_db()
+    c_.execute("INSERT INTO crmtest_log (user_id, name, first_at, last_at, n) VALUES (?,?,?,?,1) "
+               "ON CONFLICT(user_id) DO UPDATE SET last_at=excluded.last_at, name=excluded.name, n=n+1",
+               (user.id, user.display_name, now, now))
+    c_.commit()
+    c_.close()
+
+
+def _crm_done_ids():
+    c_ = _crm_db()
+    ids = {r[0] for r in c_.execute("SELECT user_id FROM crmtest_log").fetchall()}
+    c_.close()
+    return ids
+
+
+def _crm_view():
     view = discord.ui.View()
     view.add_item(discord.ui.Button(label="Otvori CRM test", emoji="🧪", url=CRM_TEST_URL))
-    await interaction.response.send_message("🧪 CRM test — klikni dugme ispod:", view=view, ephemeral=True)
+    return view
+
+
+@tree.command(name="crmtest", description="Otvori CRM test stranicu", guild=GUILD_OBJ)
+async def crmtest(interaction: discord.Interaction):
+    try:
+        await asyncio.to_thread(_crm_log, interaction.user)
+    except Exception as e:
+        print("[CRMTEST] log fail:", e, flush=True)
+    await interaction.response.send_message("🧪 CRM test — klikni dugme ispod:", view=_crm_view(), ephemeral=True)
+
+
+@tree.command(name="crmbump", description="Manager: podseti u tiketu sve chattere koji još nisu pokrenuli /crmtest", guild=GUILD_OBJ)
+@app_commands.describe(samo_lista="True = samo prikaži ko nije pokrenuo, bez slanja")
+@need_off_manager()
+async def crmbump(interaction: discord.Interaction, samo_lista: bool = False):
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    guild = interaction.guild
+    role = guild.get_role(TQ_CHATTER_ROLE)
+    done = await asyncio.to_thread(_crm_done_ids)
+    todo = [m for m in (role.members if role else []) if not m.bot and m.id not in done]
+    if samo_lista:
+        names = ", ".join(sorted(m.display_name for m in todo)) or "—"
+        return await interaction.followup.send(
+            f"🧪 /crmtest pokrenulo: **{len(done)}** · nije: **{len(todo)}**\n{names}"[:1990], ephemeral=True)
+    sent, missing = 0, []
+    for m in todo:
+        ch = find_ticket_channel(guild, m.id)
+        if not ch:
+            missing.append(m.display_name)
+            continue
+        try:
+            await ch.send(
+                f"🧪 {m.mention} — još nisi uradio/la **CRM test**. Pokreni komandu `/crmtest` ovde u tiketu "
+                f"i uradi test što pre.",
+                allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False),
+            )
+            sent += 1
+        except Exception as e:
+            missing.append(f"{m.display_name} ({type(e).__name__})")
+        await asyncio.sleep(0.4)
+    await interaction.followup.send(
+        f"✅ Podsetnik poslat u {sent} tiketa (pokrenulo /crmtest: {len(done)})."
+        + (f"\nBez tiketa / greška: {', '.join(missing)}" if missing else ""),
+        ephemeral=True,
+    )
 
 
 @tree.command(name="farm", description="Otvori formu za farm unos", guild=GUILD_OBJ)
