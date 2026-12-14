@@ -34,7 +34,7 @@ _CONFIRM_RE = re.compile(
     r"gotov[oa]?|poslat\w*|poslao|poslala|poslali|bumpovan\w*|bumpova[ol]\w*|bumpn\w*|bumped|bumpano|"
     r"sredjen\w*|sredio|sredila|resen\w*|resio|resila|zakazan\w*|zakazao|namesten\w*|namestio|ispravio|"
     r"ispravljen\w*|prebacen\w*|ubacen\w*|dodat[oa]?|"
-    r"done|did it|fixed|sent|posted|completed|finished|handled|resolved|bumped it|all set)\b"
+    r"done|did it|(alr|already|just|i) did|fixed|sent|posted|completed|finished|handled|resolved|bumped it|all set)\b"
     r"|\b(stavio|stavila|dodao|dodala|ubacio|ubacila|prebacio|prebacila|javio|javila|rekao|rekla|pitao|pitala)\s+sam\b"
     r"|\bsam\s+(stavio|dodao|ubacio|prebacio|javio|rekao|pitao|uradio|poslao|sredio|resio|bumpovao|zakazao)\b"
     r"|[✅✔☑]")
@@ -48,7 +48,7 @@ _PROMISE_RE = re.compile(
     r"\b\w{3,}(icu|acu|ecu)\b|\b(cu|cemo)\b|\bevo sad\b|\bodmah\b|\bu toku\b|\bsad cu\b|\bsredicu\b|"
     r"\bi'?ll\b|\bill do\b|\bwill do\b|\bwill (check|send|do|fix|bump|look|handle|ask|tell|add|post)\b|"
     r"\bon it\b|\blet me\b|\bgonna\b|\bdoing it\b|\bi will\b|\bon my way\b|\bchecking\b|\bwill check\b|"
-    r"\bpogledam\b|\bproverim\b|\bposaljem\b|\buradim\b|\bjavim\b|\bsredim\b|\bbumpujem\b|\bbumpam\b")
+    r"\bsec\b|\bsek\b|\bsekund\w*|\bmomenat\b|\bmoment\b|\bone min\b|\b1 min\b|\bgimme\b|\bpogledam\b|\bproverim\b|\bposaljem\b|\buradim\b|\bjavim\b|\bsredim\b|\bbumpujem\b|\bbumpam\b")
 _IMP = ("posalji|uradi|proveri|pogledaj|stavi|dodaj|prebaci|javi|sredi|resi|napravi|zakazi|ubaci|skini|obrisi|"
         "promeni|pitaj|izbaci|vrati|resetuj|pusti|odobri|cimni|cimaj|zavrsi|spici|pingaj|pinguj|unsenduj|reassignuj|"
         "ugasi|upali|namesti|ispravi|pogledajte|proverite|posaljite|uradite|stavite|dodajte")
