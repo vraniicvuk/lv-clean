@@ -9183,6 +9183,13 @@ async def _setup_hook():
     # bridge (HTTP port) se diže PRE Discord logina, da Render odmah vidi port
     # i da /as i /announcement vrate jasnu grešku (503) umesto 502 dok bot nije spreman
     await start_bridge_server()
+    # Claude Duet: log CELOG Discord servera (svi kanali, i bez taga) + Discord tagovi u get_open
+    try:
+        import discord_log
+        _dc_dir = os.path.dirname(OFF_DAYS_DB) or "."
+        discord_log.setup(bot, GUILD_ID, os.path.join(_dc_dir, "discord_log.db"), VUK_DISCORD_ID, VUK_SUPER_ROLE_ID)
+    except Exception as e:
+        print("[DCLOG] setup fail:", e, flush=True)
     # persistentna dugmad za /test (rade i posle restarta)
     bot.add_view(TestDoneView())
     bot.add_view(TestReviewView())

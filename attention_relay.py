@@ -24,6 +24,24 @@ _state = {"generated": None, "received": None, "items": [], "tasks": [], "work_h
 _pending_acks = set()
 _groups = {}          # group_log.id -> poruka (od lv-tg); čuva se GROUP_KEEP_H
 GROUP_KEEP_H = 48
+# Discord log (discord_log.py, isti proces): dc_tag stavke + dodatni alati
+_dc = {"open": None, "digest": None, "ack": None}
+
+
+def add_discord(tools, open_fn, digest_fn, ack_fn):
+    _dc.update(open=open_fn, digest=digest_fn, ack=ack_fn)
+    for t in tools:
+        if t["name"] not in _BY_NAME:
+            TOOLS.insert(len(TOOLS) - 1, t)   # pre ack
+            _BY_NAME[t["name"]] = t
+
+
+def _dc_safe(fn, *a):
+    try:
+        return fn(*a) if fn else []
+    except Exception as e:
+        print("[ATTN] discord_log fail:", e, flush=True)
+        return []
 ACK_WORDS = ("forward", "fwd", "let the chatters know", "let them know", "noted", "on it", "done", "fixed",
              "handled", "resolved", "taking care", "checking", "will check", "sent to", "passed",
              "prosleđ", "prosled", "rešeno", "reseno", "sređeno", "sredjeno", "radim", "proveravam", "javljam")
@@ -64,7 +82,9 @@ def tool_get_open(args):
     now = time.time()
     min_age = float(args.get("min_age_min") or 0)
     src = args.get("source")
-    items = [_public(i, now) for i in _state["items"] if i.get("status") == "open" and i.get("id") not in _pending_acks]
+    items = [_public(i, now) for i in _state["items"] if i.get("status") == "open" and i.get("id") not in _pending_acks
+             and i.get("source") != "dc_tag"]
+    items += [_public(i, now) for i in _dc_safe(_dc["open"])]
     items = [i for i in items if (i.get("waiting_min") or 0) >= min_age]
     tasks = [_public_task(t, now) for t in _state["tasks"]]
     if src:
@@ -77,7 +97,9 @@ def tool_get_open(args):
 def tool_get_digest(args):
     now = time.time()
     since = now - float(args.get("since_hours") or 12) * 3600
-    rows = [i for i in _state["items"] if (i.get("first_epoch") or 0) >= since or i.get("status") == "open"]
+    rows = [i for i in _state["items"] if ((i.get("first_epoch") or 0) >= since or i.get("status") == "open")
+            and i.get("source") != "dc_tag"]
+    rows += [i for i in _dc_safe(_dc["digest"], 0) if (i.get("first_epoch") or 0) >= since or i.get("status") == "open"]
     opened = [_public(i, now) for i in rows if i.get("status") == "open" and i.get("id") not in _pending_acks]
     closed = [_public(i, now) for i in rows if i.get("status") != "open" or i.get("id") in _pending_acks]
     tasks = [_public_task(t, now) for t in _state["tasks"]]
@@ -172,6 +194,12 @@ def tool_ack(args):
     done, skipped = [], []
     for raw in ids:
         s = str(raw)
+        if s.startswith("dc-"):
+            if _dc_safe(_dc["ack"], [s]):
+                done.append(s)
+            else:
+                skipped.append({"id": s, "why": "nije Discord tag"})
+            continue
         if s.startswith("uradi-"):
             skipped.append({"id": s, "why": "uradi zadatak — zatvara se dugmetom ✅ u botu"})
             continue
@@ -191,7 +219,8 @@ def tool_ack(args):
 TOOLS = [
     {"name": "get_open",
      "description": "Sve što trenutno čeka na Vuka: neodgovoreni DM-ovi (Telegram Business), tagovi/reply-jevi "
-                    "u grupama i otvoreni !uradi zadaci. waiting_min = koliko dugo čeka.",
+                    "u Telegram grupama, Discord tagovi (dc_tag: @vuk, supervisor rola ili reply na Vukovu poruku — "
+                    "zatvara se kad Vuk napiše u tom kanalu) i otvoreni !uradi zadaci. waiting_min = koliko dugo čeka.",
      "inputSchema": {"type": "object", "properties": {
          "min_age_min": {"type": "number", "description": "Samo stavke koje čekaju bar ovoliko minuta."},
          "source": {"type": "string", "enum": ["tg_dm", "tg_tag", "dc_tag", "uradi"]}}},
@@ -202,14 +231,15 @@ TOOLS = [
          "since_hours": {"type": "number", "description": "Koliko sati unazad (default 12, max 48)."}}},
      "annotations": {"readOnlyHint": True}, "fn": tool_get_digest},
     {"name": "list_groups",
-     "description": "Spisak Telegram grupa u kojima je bot član, sa brojem poruka i poslednjom aktivnošću.",
+     "description": "Spisak Telegram grupa u kojima je bot član, sa brojem poruka i poslednjom aktivnošću. "
+                    "Za Discord kanale: discord_channels.",
      "inputSchema": {"type": "object", "properties": {
          "since_hours": {"type": "number", "description": "Period (default 24, max 48)."}}},
      "annotations": {"readOnlyHint": True}, "fn": tool_list_groups},
     {"name": "get_group_activity",
      "description": "Poruke iz grupa (ceo tok, ne samo tagovi) sa oznakama: direktni odgovori, da li je Vuk odgovorio, "
                     "da li postoji potvrda (forwarded / noted / let the chatters know...), screenshot, koliko dugo stoji. "
-                    "Koristi za nalaženje nesporazuma i problema na koje niko nije reagovao.",
+                    "Koristi za nalaženje nesporazuma i problema na koje niko nije reagovao. Samo Telegram — za Discord: discord_activity.",
      "inputSchema": {"type": "object", "properties": {
          "since_hours": {"type": "number", "description": "Koliko sati unazad (default 6, max 48)."},
          "chat": {"type": "string", "description": "Deo imena grupe ili chat_id (opciono)."},
@@ -218,7 +248,7 @@ TOOLS = [
      "annotations": {"readOnlyHint": True}, "fn": tool_get_group_activity},
     {"name": "ack",
      "description": "Zatvori stavke (kad Vuk kaže da je rešeno ili da se ignoriše). Ne šalje nikakvu poruku. "
-                    "!uradi zadaci se ovde ne zatvaraju.",
+                    "Discord tagovi imaju id oblika dc-<broj>. !uradi zadaci se ovde ne zatvaraju.",
      "inputSchema": {"type": "object", "properties": {
          "ids": {"type": "array", "items": {"type": ["integer", "string"]}},
          "note": {"type": "string"}}, "required": ["ids"]},
