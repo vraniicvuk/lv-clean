@@ -5880,23 +5880,27 @@ def _bc_wrap(handler):
 def _cover_offer_db():
     conn = _db()
     conn.execute("CREATE TABLE IF NOT EXISTS cover_offer (bid TEXT PRIMARY KEY, target TEXT, created_at TEXT, status TEXT DEFAULT 'open')")
+    if "kind" not in {r[1] for r in conn.execute("PRAGMA table_info(cover_offer)").fetchall()}:
+        conn.execute("ALTER TABLE cover_offer ADD COLUMN kind TEXT DEFAULT 'cover'")
     return conn
 
 
-def _cover_offer_add(bid, target):
+def _cover_offer_add(bid, target, kind="cover"):
+    """kind: 'cover' (briše se na odobren /reqcover) ili 'off' (briše se na odobren /reqoff)."""
     if not bid:
         return
     conn = _cover_offer_db()
-    conn.execute("INSERT OR REPLACE INTO cover_offer (bid, target, created_at, status) VALUES (?,?,?, 'open')",
-                 (bid, target, _local_now().isoformat()))
+    conn.execute("INSERT OR REPLACE INTO cover_offer (bid, target, created_at, status, kind) VALUES (?,?,?, 'open', ?)",
+                 (bid, target, _local_now().isoformat(), kind))
     conn.commit()
     conn.close()
 
 
-async def _cover_offer_take(shift):
-    """Ako postoji otvorena cover ponuda za tu smenu (ili 'all', <24h) → obriši njene poruke. Vraća True ako je bila."""
+async def _cover_offer_take(shift, kind="cover"):
+    """Ako postoji otvorena ponuda (cover/off) za tu smenu (ili 'all', <24h) → obriši njene poruke. Vraća True ako je bila."""
     conn = _cover_offer_db()
-    rows = conn.execute("SELECT bid, target, created_at FROM cover_offer WHERE status='open' ORDER BY created_at").fetchall()
+    rows = conn.execute("SELECT bid, target, created_at FROM cover_offer WHERE status='open' AND COALESCE(kind,'cover')=? "
+                        "ORDER BY created_at", (kind,)).fetchall()
     conn.close()
     now = _local_now().replace(tzinfo=None)
     hit = None
@@ -5914,7 +5918,7 @@ async def _cover_offer_take(shift):
         fresh = [r for r in rows if (now - datetime.fromisoformat(r["created_at"]).replace(tzinfo=None)).total_seconds() <= 24 * 3600]
         if len(fresh) == 1:
             hit = fresh[0]  # jedina otvorena ponuda — uzmi je i ako smena ne odgovara
-    print(f"[COVER-OFFER] take shift={shift} open={[(r['bid'], r['target']) for r in rows]} hit={hit['bid'] if hit else None}", flush=True)
+    print(f"[COVER-OFFER] take kind={kind} shift={shift} open={[(r['bid'], r['target']) for r in rows]} hit={hit['bid'] if hit else None}", flush=True)
     if not hit:
         return False
     conn = _cover_offer_db()
@@ -6136,9 +6140,12 @@ async def handle_bridge_ticket_broadcast(request):
             if rest.strip():
                 text = rest.strip()
         body = f"<@&{role_id}>\n{text}"
-        if "reqcover" in text.lower():
+        _low = text.lower()
+        _kind = "cover" if "reqcover" in _low else ("off" if re.search(r"\b(req\s*off|off)\b", _low) else None)
+        if _kind:
             try:
-                _cover_offer_add(_BC_SINK.get(), target)
+                _cover_offer_add(_BC_SINK.get(), target, _kind)
+                print(f"[COVER-OFFER] nova {_kind} ponuda target={target}", flush=True)
             except Exception as e:
                 print("[COVER-OFFER] add fail:", e, flush=True)
 
@@ -7474,6 +7481,15 @@ class ReqDecisionView(discord.ui.View):
                 detail += f"\n**Razlog:** {req['reason']}"
 
         await asyncio.to_thread(_req_set, req["id"], status="approved", decided_by=interaction.user.id)
+        if req.get("kind") in ("off", "multioff"):
+            async def _off_after_approve(rq):
+                sh = (rq.get("shift") or "").lower()
+                sh = {"grave": "graveyard", "after": "afternoon"}.get(sh, sh)
+                try:
+                    await _cover_offer_take(sh, "off")
+                except Exception as e:
+                    print("[COVER-OFFER] off take fail:", e, flush=True)
+            asyncio.create_task(_off_after_approve(req))
         if req.get("kind") == "cover":
             async def _cover_after_approve(g, rq):
                 sh = (rq.get("shift") or "").lower()
