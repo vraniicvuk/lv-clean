@@ -31,9 +31,15 @@ _inserts = 0
 # ---------------------------------------------------------------- baza
 def _conn():
     c = sqlite3.connect(_cfg["db"], timeout=15)
+    if c.execute("PRAGMA user_version").fetchone()[0] < 2:
+        # v2: rola i direktan tag razdvojeni → stari log se briše, backfill ga puni ponovo (48h)
+        c.execute("DROP TABLE IF EXISTS dc_log")
+        c.execute("PRAGMA user_version=2")
+        c.commit()
     c.execute("CREATE TABLE IF NOT EXISTS dc_log (msg_id INTEGER PRIMARY KEY, channel_id INTEGER, channel TEXT, "
               "author_id INTEGER, author TEXT, is_vuk INTEGER, is_bot INTEGER, text TEXT, media TEXT, "
-              "reply_to INTEGER, tags_vuk INTEGER DEFAULT 0, ts REAL, link TEXT, edited INTEGER DEFAULT 0)")
+              "reply_to INTEGER, tags_vuk INTEGER DEFAULT 0, ts REAL, link TEXT, edited INTEGER DEFAULT 0, "
+              "tag_role INTEGER DEFAULT 0)")
     c.execute("CREATE INDEX IF NOT EXISTS dc_log_ch_ts ON dc_log(channel_id, ts)")
     c.execute("CREATE INDEX IF NOT EXISTS dc_log_ts ON dc_log(ts)")
     c.execute("CREATE TABLE IF NOT EXISTS dc_acks (msg_id INTEGER PRIMARY KEY, ts REAL)")
@@ -61,13 +67,14 @@ def _row(m: discord.Message, reply_author=None):
     ref = m.reference.message_id if m.reference and m.reference.channel_id == m.channel.id else None
     if reply_author is None and m.reference and isinstance(m.reference.resolved, discord.Message):
         reply_author = m.reference.resolved.author.id
-    tagged = (any(u.id == vuk for u in m.mentions) or any(r.id == role for r in m.role_mentions)
-              or (reply_author == vuk))
+    tagged = any(u.id == vuk for u in m.mentions) or (reply_author == vuk)
+    role_tag = any(r.id == role for r in m.role_mentions)
+    human = m.author.id != vuk and not m.author.bot
     return (m.id, m.channel.id, _chan_name(m.channel), m.author.id, m.author.display_name,
             1 if m.author.id == vuk else 0, 1 if m.author.bot else 0,
             (m.clean_content or "")[:1500], _media(m), ref,
-            1 if (tagged and m.author.id != vuk and not m.author.bot) else 0,
-            m.created_at.timestamp(), m.jump_url, 1 if m.edited_at else 0)
+            1 if (tagged and human) else 0,
+            m.created_at.timestamp(), m.jump_url, 1 if m.edited_at else 0, 1 if (role_tag and human) else 0)
 
 
 def _insert(rows):
@@ -76,7 +83,7 @@ def _insert(rows):
         return 0
     c = _conn()
     before = c.total_changes
-    c.executemany("INSERT OR IGNORE INTO dc_log VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    c.executemany("INSERT OR IGNORE INTO dc_log VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     n = c.total_changes - before
     _inserts += n
     if _inserts > 2000:
@@ -312,10 +319,10 @@ def tool_discord_activity(args):
     c = _conn()
     # 2h ranije da bi se videli i odgovori na poruke sa početka perioda
     rows = c.execute("SELECT msg_id, channel_id, channel, author_id, author, is_vuk, is_bot, text, media, reply_to, "
-                     "tags_vuk, ts, link, edited FROM dc_log WHERE ts>=? ORDER BY ts, msg_id", (cut - 7200,)).fetchall()
+                     "tags_vuk, ts, link, edited, tag_role FROM dc_log WHERE ts>=? ORDER BY ts, msg_id", (cut - 7200,)).fetchall()
     c.close()
     keys = ("msg_id", "channel_id", "channel", "from_id", "from", "is_vuk", "is_bot", "text", "media", "reply_to",
-            "tags_vuk", "ts", "link", "edited")
+            "tags_vuk", "ts", "link", "edited", "tag_role")
     msgs = [dict(zip(keys, r)) for r in rows]
     by_chat = {}
     for m in msgs:
@@ -340,6 +347,7 @@ def tool_discord_activity(args):
             item = {
                 "id": f"dc-{m['msg_id']}", "channel": m["channel"], "from": m["from"],
                 "is_vuk": bool(m["is_vuk"]), "is_bot": bool(m["is_bot"]), "tags_vuk": bool(m["tags_vuk"]),
+                "tags_supervisor_role": bool(m["tag_role"]),
                 "time": ar._fmt(m["ts"]), "age_min": int((now - m["ts"]) // 60),
                 "text": m["text"], "media": m["media"], "edited": bool(m["edited"]), "link": m["link"],
                 "reply_to_msg": f"dc-{m['reply_to']}" if m["reply_to"] else None,
@@ -352,7 +360,7 @@ def tool_discord_activity(args):
             }
             is_ack_itself = any(w in (m["text"] or "").lower() for w in ar.ACK_WORDS)
             item["no_response"] = not rs and not ack_txt and not is_ack_itself
-            if only_tags and not item["tags_vuk"]:
+            if only_tags and not (item["tags_vuk"] or item["tags_supervisor_role"]):
                 continue
             if only_open and not (item["no_response"] and not item["is_vuk"] and not item["is_bot"]):
                 continue
@@ -362,7 +370,8 @@ def tool_discord_activity(args):
     return {**_meta(), "since_hours": hours, "count": len(items), "truncated": len(items) > limit,
             "messages": items[-limit:],
             "how_to_read": "Sve poruke sa Discord servera (svi kanali i threadovi koje bot vidi), i bez taga. "
-                           "tags_vuk=true: tagovan Vuk/supervisor rola ili reply na Vukovu poruku. no_response=true: niko "
+                           "tags_vuk=true: lično tagovan Vuk ili reply na njegovu poruku (to ide i u get_open kao dc_tag); "
+                           "tags_supervisor_role=true: tag supervisor role (te ide i postojeći role-ping na Telegram). no_response=true: niko "
                            "nije odgovorio (reply) niti napisao potvrdu (forwarded/noted/let the chatters know...) u sat posle. "
                            "vuk_wrote_after_in_channel: Vuk je kasnije pisao u tom kanalu. Sadržaj slika se ne vidi. "
                            "Procenu da li je nešto žalba ili rešeno donosi Claude iz konteksta."}
@@ -383,7 +392,7 @@ TOOLS = [
          "since_hours": {"type": "number", "description": "Koliko sati unazad (default 6, max 72)."},
          "channel": {"type": "string", "description": "Deo imena kanala ili channel_id (opciono)."},
          "only_unanswered": {"type": "boolean", "description": "Samo poruke drugih ljudi bez ikakvog odgovora/potvrde."},
-         "only_vuk_tags": {"type": "boolean", "description": "Samo poruke gde je Vuk tagovan (ili reply na njega)."},
+         "only_vuk_tags": {"type": "boolean", "description": "Samo poruke gde je Vuk tagovan, reply na njega ili tag supervisor role."},
          "limit": {"type": "integer", "description": "Max poruka (default 300, najnovije)."}}},
      "annotations": {"readOnlyHint": True}, "fn": tool_discord_activity},
 ]
