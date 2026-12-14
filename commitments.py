@@ -49,12 +49,14 @@ _PROMISE_RE = re.compile(
     r"\bi'?ll\b|\bill do\b|\bwill do\b|\bwill (check|send|do|fix|bump|look|handle|ask|tell|add|post)\b|"
     r"\bon it\b|\blet me\b|\bgonna\b|\bdoing it\b|\bi will\b|\bon my way\b|\bchecking\b|\bwill check\b|"
     r"\bpogledam\b|\bproverim\b|\bposaljem\b|\buradim\b|\bjavim\b|\bsredim\b|\bbumpujem\b|\bbumpam\b")
+_IMP = ("posalji|uradi|proveri|pogledaj|stavi|dodaj|prebaci|javi|sredi|resi|napravi|zakazi|ubaci|skini|obrisi|"
+        "promeni|pitaj|izbaci|vrati|resetuj|pusti|odobri|cimni|cimaj|zavrsi|spici|pingaj|pinguj|unsenduj|reassignuj|"
+        "ugasi|upali|namesti|ispravi|pogledajte|proverite|posaljite|uradite|stavite|dodajte")
+# zapovedni oblici (uradi / uradite), ne infinitiv (uraditi) — "napraviti up sale" nije zahtev
 _REQ_RE = re.compile(
-    r"\b(bump\w*|posalji\w*|uradi\w*|proveri\w*|pogledaj\w*|stavi\w*|dodaj\w*|prebaci\w*|javi\w*|sredi\w*|resi\w*|"
-    r"napravi\w*|zakazi\w*|ubaci\w*|skini\w*|obrisi\w*|promeni\w*|pitaj\w*|reci\w*|treba\w*|moze\w* li|mozes|"
-    r"izbaci\w*|vrati\w*|resetuj\w*|pusti\w*|odobri\w*|spic\w*|pingu\w*|cimni\w*|cimaj\w*|stavite|zavrsi\w*|"
-    r"molim|hitno|asap|pls|plz|please|can you|could you|would you|need|needs|check|send|fix|add|remove|change|"
-    r"tell|ask|look|unsend|reassign|assign|approve|update)\b")
+    r"\b(" + _IMP + r")(te|j|jte)?\b|\bbump\w*|\breci\b|\brecite\b|\btreba\w*|\bmoze\w* li\b|\bmozes\b|\bmolim\b|"
+    r"\bhitno\b|\basap\b|\bpls\b|\bplz\b|\bplease\b|\bcan you\b|\bcould you\b|\bwould you\b|\bneed\w*\b|"
+    r"\b(check|send|fix|add|remove|change|tell|ask|look at|unsend|reassign|assign|approve|update)\b")
 _EMOJI_ONLY_RE = re.compile(r"^[\W_]+$")
 
 
@@ -78,6 +80,8 @@ def agree_kind(t):
     if _PROMISE_RE.search(n):
         return "promise"
     words = re.findall(r"[\w']+|[^\w\s]", n)
+    if words and words[0] in ("da", "daa") and len(n) > 12:
+        return None   # "da, da ni slucajno..." = slaganje u razgovoru, ne pristanak na zadatak
     if len(n) <= 40 and words and (words[0] in _AGREE_TOK or raw.split()[0] in _AGREE_TOK
                                    or any(w in _AGREE_TOK for w in n.split()[:3])):
         return "ok"
