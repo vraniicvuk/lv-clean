@@ -1301,7 +1301,78 @@ QC_SECTIONS = [
     ("concl", "ZAKLJUCAK"),
 ]
 QC_LABELS = dict(QC_SECTIONS)
-_qc_drafts = {}  # user_id -> {chatter, datum, text{}, imgs{}, editor}
+_qc_drafts = {}  # user_id -> {chatter, datum, text{}, imgs{}, editor} — keš; trajno u bazi (preživi deploy)
+QC_DRAFT_MAX_DAYS = 3
+
+
+def _qcd_db():
+    c_ = _db()
+    c_.execute("CREATE TABLE IF NOT EXISTS qc_drafts (uid INTEGER PRIMARY KEY, chatter TEXT, datum TEXT, channel_id INTEGER, text_json TEXT, updated TEXT)")
+    c_.execute("CREATE TABLE IF NOT EXISTS qc_draft_imgs (uid INTEGER, section TEXT, fn TEXT, data BLOB, ord INTEGER)")
+    return c_
+
+
+def _qcd_save(d, new=False):
+    try:
+        c_ = _qcd_db()
+        if new:
+            c_.execute("DELETE FROM qc_draft_imgs WHERE uid=?", (d["uid"],))
+        c_.execute("INSERT OR REPLACE INTO qc_drafts (uid, chatter, datum, channel_id, text_json, updated) VALUES (?,?,?,?,?,?)",
+                   (d["uid"], d["chatter"], d["datum"], d.get("channel_id"), json.dumps(d["text"]), _local_now().isoformat()))
+        c_.commit()
+        c_.close()
+    except Exception as e:
+        print("[QC] draft save fail:", e, flush=True)
+
+
+def _qcd_add_img(uid, section, fn, data):
+    try:
+        c_ = _qcd_db()
+        c_.execute("INSERT INTO qc_draft_imgs (uid, section, fn, data, ord) VALUES (?,?,?,?,?)", (uid, section, fn, data, int(time.time() * 1000)))
+        c_.commit()
+        c_.close()
+    except Exception as e:
+        print("[QC] draft img save fail:", e, flush=True)
+
+
+def _qcd_clear_imgs(uid):
+    c_ = _qcd_db()
+    c_.execute("DELETE FROM qc_draft_imgs WHERE uid=?", (uid,))
+    c_.commit()
+    c_.close()
+
+
+def _qcd_delete(uid):
+    _qc_drafts.pop(uid, None)
+    try:
+        c_ = _qcd_db()
+        c_.execute("DELETE FROM qc_drafts WHERE uid=?", (uid,))
+        c_.execute("DELETE FROM qc_draft_imgs WHERE uid=?", (uid,))
+        c_.commit()
+        c_.close()
+    except Exception as e:
+        print("[QC] draft delete fail:", e, flush=True)
+
+
+def _qcd_load_all():
+    """Na startu: vrati sve otvorene /qc draftove (tekst + slike) iz baze; stariji od QC_DRAFT_MAX_DAYS se brišu."""
+    c_ = _qcd_db()
+    cutoff = (_local_now() - timedelta(days=QC_DRAFT_MAX_DAYS)).isoformat()
+    old = [r["uid"] for r in c_.execute("SELECT uid FROM qc_drafts WHERE updated<?", (cutoff,)).fetchall()]
+    for uid in old:
+        c_.execute("DELETE FROM qc_drafts WHERE uid=?", (uid,))
+        c_.execute("DELETE FROM qc_draft_imgs WHERE uid=?", (uid,))
+    c_.commit()
+    n = 0
+    for r in c_.execute("SELECT * FROM qc_drafts").fetchall():
+        d = {"uid": r["uid"], "chatter": r["chatter"], "datum": r["datum"], "channel_id": r["channel_id"],
+             "text": json.loads(r["text_json"] or "{}"), "imgs": {}, "editor": None}
+        for im in c_.execute("SELECT section, fn, data FROM qc_draft_imgs WHERE uid=? ORDER BY ord", (r["uid"],)).fetchall():
+            d["imgs"].setdefault(im["section"], []).append((im["fn"], bytes(im["data"])))
+        _qc_drafts[r["uid"]] = d
+        n += 1
+    c_.close()
+    print(f"[QC] vraćeno {n} otvorenih /qc draftova posle restarta (obrisano starih: {len(old)})", flush=True)
 
 
 async def qc_date_autocomplete(interaction: discord.Interaction, current: str):
@@ -1327,40 +1398,95 @@ def _qc_render(d):
 
 
 async def _qc_refresh(d):
+    if not d.get("editor"):
+        return
     try:
         await d["editor"].edit_original_response(content=_qc_render(d), view=QCEditorView(d["uid"]))
     except Exception:
         pass
 
 
+_QC_MODAL_DONE = set()  # interaction id-jevi već obrađenih modal submitova (modal klasa + listener posle restarta)
+
+
+async def _qc_modal_submit(interaction: discord.Interaction, key, value):
+    if interaction.id in _QC_MODAL_DONE:
+        return
+    _QC_MODAL_DONE.add(interaction.id)
+    if len(_QC_MODAL_DONE) > 500:
+        _QC_MODAL_DONE.clear()
+        _QC_MODAL_DONE.add(interaction.id)
+    uid = interaction.user.id
+    d = _qc_drafts.get(uid)
+    if not d:
+        return await interaction.response.send_message("❌ Draft je istekao — pokreni /qc ponovo.", ephemeral=True)
+    d["text"][key] = value or ""
+    await asyncio.to_thread(_qcd_save, d)
+    try:
+        await interaction.response.edit_message(content=_qc_render(d), view=QCEditorView(uid))
+        d["editor"] = interaction
+    except Exception as e:
+        print("[QC] modal edit fail:", e, flush=True)
+        if not interaction.response.is_done():
+            await interaction.response.send_message("✅ Sačuvano. Pokreni /qc ponovo da vidiš editor (draft je sačuvan).", ephemeral=True)
+
+
+def _qc_find_value(node, cid):
+    if isinstance(node, dict):
+        if node.get("custom_id") == cid and "value" in node:
+            return node["value"]
+        for v in node.values():
+            r = _qc_find_value(v, cid)
+            if r is not None:
+                return r
+    elif isinstance(node, list):
+        for v in node:
+            r = _qc_find_value(v, cid)
+            if r is not None:
+                return r
+    return None
+
+
+async def _qc_modal_listener(interaction: discord.Interaction):
+    """Modal otvoren pre deploya, a poslat posle — discord.py ga više ne zna, pa ga hvatamo ovde."""
+    if interaction.type != discord.InteractionType.modal_submit:
+        return
+    cid = (interaction.data or {}).get("custom_id") or ""
+    if not cid.startswith("qcm:"):
+        return
+    await asyncio.sleep(0.5)  # prednost živoj modal klasi (ako postoji)
+    if interaction.id in _QC_MODAL_DONE or interaction.response.is_done():
+        return
+    await _qc_modal_submit(interaction, cid[4:], _qc_find_value(interaction.data, "qcm_text"))
+
+
 class QCSectionModal(discord.ui.Modal):
     def __init__(self, uid, key):
-        super().__init__(title=QC_LABELS[key][:45], timeout=1800)
+        super().__init__(title=QC_LABELS[key][:45], timeout=None, custom_id=f"qcm:{key}")
         self.uid, self.key = uid, key
         cur = _qc_drafts.get(uid, {}).get("text", {}).get(key, "")
         self.field = discord.ui.TextInput(
             label=QC_LABELS[key][:45], style=discord.TextStyle.paragraph, required=False,
-            max_length=3500, default=cur or None,
+            max_length=3500, default=cur or None, custom_id="qcm_text",
         )
         self.add_item(self.field)
 
     async def on_submit(self, interaction: discord.Interaction):
-        d = _qc_drafts.get(self.uid)
-        if not d:
-            return await interaction.response.send_message("❌ Draft je istekao — pokreni /qc ponovo.", ephemeral=True)
-        d["text"][self.key] = self.field.value
-        await interaction.response.edit_message(content=_qc_render(d), view=QCEditorView(self.uid))
+        await _qc_modal_submit(interaction, self.key, self.field.value)
 
 
 class _QCSecButton(discord.ui.Button):
     def __init__(self, uid, key, row):
-        super().__init__(label=QC_LABELS[key].rstrip(":")[:30], style=discord.ButtonStyle.secondary, row=row)
-        self.uid, self.key = uid, key
+        super().__init__(label=QC_LABELS[key].rstrip(":")[:30], style=discord.ButtonStyle.secondary, row=row,
+                         custom_id=f"qc:sec:{key}")
+        self.key = key
 
     async def callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.uid:
-            return await interaction.response.send_message("❌ Nije tvoj QC.", ephemeral=True)
-        await interaction.response.send_modal(QCSectionModal(self.uid, self.key))
+        uid = interaction.user.id
+        if uid not in _qc_drafts:
+            return await interaction.response.send_message("❌ Nema aktivnog QC-a — pokreni /qc ponovo.", ephemeral=True)
+        _qc_drafts[uid]["editor"] = interaction
+        await interaction.response.send_modal(QCSectionModal(uid, self.key))
 
 
 QC_IMG_SECTION = "bads"
@@ -1375,7 +1501,9 @@ async def qc_capture_images(message):
     for att in message.attachments:
         if (att.content_type or "").startswith("image") or att.filename.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
             try:
-                d["imgs"].setdefault(QC_IMG_SECTION, []).append((att.filename, await att.read()))
+                data = await att.read()
+                d["imgs"].setdefault(QC_IMG_SECTION, []).append((att.filename, data))
+                await asyncio.to_thread(_qcd_add_img, d["uid"], QC_IMG_SECTION, att.filename, data)
                 got += 1
             except Exception as e:
                 print("[QC] img read fail:", e, flush=True)
@@ -1390,31 +1518,35 @@ async def qc_capture_images(message):
 
 
 class QCEditorView(discord.ui.View):
-    def __init__(self, uid):
-        super().__init__(timeout=3600)
+    """Persistentan (custom_id bez uid-a; vlasnik = ko klikne, poruka je ephemeral) — radi i posle deploya."""
+    def __init__(self, uid=None):
+        super().__init__(timeout=None)
         self.uid = uid
         for i, (key, _) in enumerate(QC_SECTIONS):
             self.add_item(_QCSecButton(uid, key, row=0 if i < 4 else 1))
 
     def _mine(self, interaction):
-        return interaction.user.id == self.uid and self.uid in _qc_drafts
+        self.uid = interaction.user.id
+        return self.uid in _qc_drafts
 
-    @discord.ui.button(label="Obriši slike", emoji="🗑", style=discord.ButtonStyle.secondary, row=2)
+    @discord.ui.button(label="Obriši slike", emoji="🗑", style=discord.ButtonStyle.secondary, row=2, custom_id="qc:clr")
     async def clear_imgs(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not self._mine(interaction):
-            return await interaction.response.send_message("❌ Nema aktivnog QC-a.", ephemeral=True)
+            return await interaction.response.send_message("❌ Nema aktivnog QC-a — pokreni /qc ponovo.", ephemeral=True)
         d = _qc_drafts[self.uid]
         d["imgs"] = {}
+        await asyncio.to_thread(_qcd_clear_imgs, self.uid)
+        d["editor"] = interaction
         await interaction.response.edit_message(content=_qc_render(d), view=QCEditorView(self.uid))
 
-    @discord.ui.button(label="Pošalji", emoji="✅", style=discord.ButtonStyle.success, row=2)
+    @discord.ui.button(label="Pošalji", emoji="✅", style=discord.ButtonStyle.success, row=2, custom_id="qc:send")
     async def send(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not self._mine(interaction):
-            return await interaction.response.send_message("❌ Nema aktivnog QC-a.", ephemeral=True)
+            return await interaction.response.send_message("❌ Nema aktivnog QC-a — pokreni /qc ponovo.", ephemeral=True)
         d = _qc_drafts[self.uid]
         if not (d["text"].get("concl") or "").strip():
             return await interaction.response.send_message("❌ Popuni ZAKLJUCAK pre slanja.", ephemeral=True)
-        _qc_drafts.pop(self.uid, None)
+        await asyncio.to_thread(_qcd_delete, self.uid)
         await interaction.response.edit_message(content="✅ QC report poslat.", view=None)
         import io
         ch = interaction.channel
@@ -1442,11 +1574,10 @@ class QCEditorView(discord.ui.View):
         except Exception as e:
             print('[QC] log fail:', e, flush=True)
 
-    @discord.ui.button(label="Otkaži", emoji="❌", style=discord.ButtonStyle.danger, row=2)
+    @discord.ui.button(label="Otkaži", emoji="❌", style=discord.ButtonStyle.danger, row=2, custom_id="qc:cx")
     async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if interaction.user.id != self.uid:
-            return await interaction.response.send_message("❌ Nije tvoj QC.", ephemeral=True)
-        _qc_drafts.pop(self.uid, None)
+        self.uid = interaction.user.id
+        await asyncio.to_thread(_qcd_delete, self.uid)
         await interaction.response.edit_message(content="❌ QC otkazan.", view=None)
 
 
@@ -1666,6 +1797,7 @@ async def qc_report(interaction: discord.Interaction, chatter: str, datum: str):
     d["editor"] = interaction
     d["channel_id"] = interaction.channel.id
     _qc_drafts[interaction.user.id] = d
+    await asyncio.to_thread(_qcd_save, d, True)
     await interaction.response.send_message(_qc_render(d), view=QCEditorView(interaction.user.id), ephemeral=True)
 
 
@@ -9061,6 +9193,13 @@ async def _setup_hook():
     bot.add_view(ShiftPickView())
     bot.add_view(TeamPickView())
     bot.add_view(TicketAnswerFullView())
+    # /qc editor: persistentna dugmad + draftovi iz baze + modal posle deploya
+    try:
+        _qcd_load_all()
+    except Exception as e:
+        print("[QC] draft load fail:", e, flush=True)
+    bot.add_view(QCEditorView())
+    bot.add_listener(_qc_modal_listener, "on_interaction")
 
 bot.setup_hook = _setup_hook
 bot.run(TOKEN)
