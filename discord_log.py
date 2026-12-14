@@ -222,6 +222,10 @@ async def _backfill():
             await asyncio.sleep(0.2)
         _backfill_state.update(last_done=time.time(), channels=n_ch, inserted=total, no_access=sorted(set(no_access)))
         print(f"[DCLOG] backfill: {n_ch} kanala, +{total} poruka, bez pristupa: {len(no_access)}", flush=True)
+        try:
+            await asyncio.to_thread(commitments)
+        except Exception as e:
+            print("[DCLOG] obećanja fail:", repr(e), flush=True)
     except Exception as e:
         print("[DCLOG] backfill fail:", e, flush=True)
     finally:
