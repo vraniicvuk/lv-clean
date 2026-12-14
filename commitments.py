@@ -54,7 +54,7 @@ _IMP = ("posalji|uradi|proveri|pogledaj|stavi|dodaj|prebaci|javi|sredi|resi|napr
         "ugasi|upali|namesti|ispravi|pogledajte|proverite|posaljite|uradite|stavite|dodajte")
 # zapovedni oblici (uradi / uradite), ne infinitiv (uraditi) — "napraviti up sale" nije zahtev
 _REQ_RE = re.compile(
-    r"\b(" + _IMP + r")(te|j|jte)?\b|\bbump\w*|\breci\b|\brecite\b|\btreba\w*|\bmoze\w* li\b|\bmozes\b|\bmolim\b|"
+    r"\b(" + _IMP + r")(te|j|jte)?\b|\bbump\w*|\breci\b|\brecite\b|\btreba(s|te|mo|lo bi)?\b|\bmoze\w* li\b|\bmozes\b|\bmolim\b|"
     r"\bhitno\b|\basap\b|\bpls\b|\bplz\b|\bplease\b|\bcan you\b|\bcould you\b|\bwould you\b|\bneed\w*\b|"
     r"\b(check|send|fix|add|remove|change|tell|ask|look at|unsend|reassign|assign|approve|update)\b")
 _EMOJI_ONLY_RE = re.compile(r"^[\W_]+$")
