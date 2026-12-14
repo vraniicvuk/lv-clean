@@ -52,8 +52,9 @@ _PROMISE_RE = re.compile(
 _REQ_RE = re.compile(
     r"\b(bump\w*|posalji\w*|uradi\w*|proveri\w*|pogledaj\w*|stavi\w*|dodaj\w*|prebaci\w*|javi\w*|sredi\w*|resi\w*|"
     r"napravi\w*|zakazi\w*|ubaci\w*|skini\w*|obrisi\w*|promeni\w*|pitaj\w*|reci\w*|treba\w*|moze\w* li|mozes|"
+    r"izbaci\w*|vrati\w*|resetuj\w*|pusti\w*|odobri\w*|spic\w*|pingu\w*|cimni\w*|cimaj\w*|stavite|zavrsi\w*|"
     r"molim|hitno|asap|pls|plz|please|can you|could you|would you|need|needs|check|send|fix|add|remove|change|"
-    r"tell|ask|look|unsend|reassign|assign|approve|update)\b|\?")
+    r"tell|ask|look|unsend|reassign|assign|approve|update)\b")
 _EMOJI_ONLY_RE = re.compile(r"^[\W_]+$")
 
 
@@ -138,7 +139,11 @@ def detect(msgs, kind, chat, id_prefix, fmt, window_s=900):
                       and m["ts"] - x["ts"] <= 24 * 3600]
             if others:
                 reqs = others[-3:]
-                conf = "high" if (request_like(" ".join(_txt(x) for x in reqs)) or ak == "promise") else "medium"
+                if not request_like(" ".join(_txt(x) for x in reqs)) and ak != "promise":
+                    # "da"/"ok" na običan razgovor (bez zahteva) nije obećanje
+                    last_vuk = i
+                    continue
+                conf = "high"
         if not reqs and kind == "group":
             cand = None
             for x in reversed(msgs[max(0, i - 25):i]):
