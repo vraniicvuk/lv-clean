@@ -306,6 +306,12 @@ def commitments():
             items.append(cm.public(it, now))
     c.close()
     _commit_cache.update(ts=now, items=items)
+    sig = tuple((x["id"], x["status"]) for x in items)
+    if sig != _commit_cache.get("sig"):
+        _commit_cache["sig"] = sig
+        op = [x for x in items if x["status"] == "open"]
+        print(f"[DCLOG] obećanja: {len(op)} otvoreno / {len(items)} ukupno — "
+              + ", ".join(f"{x['id']}@{x['chat']}({x['confidence']})" for x in op[-15:]), flush=True)
     return items
 
 
