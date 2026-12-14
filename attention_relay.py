@@ -12,6 +12,8 @@ import hmac
 import time
 from datetime import datetime, UTC
 
+import commitments as cm
+
 try:
     from zoneinfo import ZoneInfo
     _BG = ZoneInfo("Europe/Belgrade")
@@ -20,16 +22,17 @@ except Exception:  # pragma: no cover
 
 MCP_TOKEN = os.getenv("MCP_TOKEN", "").strip()
 
-_state = {"generated": None, "received": None, "items": [], "tasks": [], "work_hours": None}
+_state = {"generated": None, "received": None, "items": [], "tasks": [], "work_hours": None, "commitments": []}
 _pending_acks = set()
+_pending_cacks = set()   # ack-ovi obećanja iz Telegrama (cdm-/cg-/cat-) dok ih lv-tg ne primeni
 _groups = {}          # group_log.id -> poruka (od lv-tg); čuva se GROUP_KEEP_H
 GROUP_KEEP_H = 48
 # Discord log (discord_log.py, isti proces): dc_tag stavke + dodatni alati
-_dc = {"open": None, "digest": None, "ack": None}
+_dc = {"open": None, "digest": None, "ack": None, "commits": None, "commit_ack": None}
 
 
-def add_discord(tools, open_fn, digest_fn, ack_fn):
-    _dc.update(open=open_fn, digest=digest_fn, ack=ack_fn)
+def add_discord(tools, open_fn, digest_fn, ack_fn, commits_fn=None, commit_ack_fn=None):
+    _dc.update(open=open_fn, digest=digest_fn, ack=ack_fn, commits=commits_fn, commit_ack=commit_ack_fn)
     for t in tools:
         if t["name"] not in _BY_NAME:
             TOOLS.insert(len(TOOLS) - 1, t)   # pre ack
@@ -188,6 +191,44 @@ def tool_get_group_activity(args):
                            "se ne vidi, samo caption). Procenu da li je nesporazum rešen donosi Claude iz konteksta."}
 
 
+def tool_get_commitments(args):
+    now = time.time()
+    hours = min(float(args.get("since_hours") or 168), 168)
+    cut = now - hours * 3600
+    status = (args.get("status") or "open").lower()
+    src = args.get("source")
+    min_age = float(args.get("min_age_min") or 0)
+    tg = [dict(i) for i in (_state.get("commitments") or [])]
+    for i in tg:
+        if i.get("id") in _pending_cacks and i.get("status") == "open":
+            i["status"] = "acked"
+    items = tg + [dict(i) for i in _dc_safe(_dc["commits"])]
+    items = [i for i in items if (i.get("vuk_ts_epoch") or 0) >= cut]
+    for i in items:
+        if i.get("status") == "open":
+            i["unconfirmed_min"] = int((now - (i.get("vuk_ts_epoch") or now)) // 60)
+    if status != "all":
+        items = [i for i in items if i.get("status") == status]
+    if src:
+        items = [i for i in items if i.get("source") == src]
+    items = [i for i in items if status != "open" or (i.get("unconfirmed_min") or 0) >= min_age]
+    items.sort(key=lambda i: i.get("vuk_ts_epoch") or 0)
+    for i in items:
+        i.pop("vuk_ts_epoch", None)
+    meta = _meta(now)
+    if _state.get("commitments") is None:
+        meta["warning"] = (meta.get("warning") or "") + " lv-tg nije poslao obećanja (greška u računanju ili stara verzija)."
+    return {**meta, "since_hours": hours, "status": status, "count": len(items), "commitments": items,
+            "how_to_read": "Svaka stavka: neko je tražio nešto od Vuka (who/request), Vuk je odgovorio pristankom "
+                           "(vuk_reply: ok/aj/važi/evo sad/uradiću/on it...) a POSLE toga u istom razgovoru nije napisao "
+                           "potvrdu (urađeno/done/poslato/bumpovano/✅...). unconfirmed_min = koliko stoji od Vukovog "
+                           "odgovora. confidence: high = reply na zahtev ili DM; medium = zahtev u grupi pre Vukove poruke; "
+                           "low = Vuk sam obećao bez jasnog zahteva, ili tekst Vukovog odgovora nije sačuvan. after = "
+                           "poruke posle (da li je druga strana rekla hvala, pitala ponovo...). Zatvara se Vukovom "
+                           "potvrdom u istom razgovoru ili ack(id) kad Vuk kaže da je urađeno/ignoriši. "
+                           "Bolje prijaviti previše: Vuk sam skida stavke."}
+
+
 def tool_ack(args):
     ids = args.get("ids") or ([args["id"]] if "id" in args else [])
     open_ids = {i.get("id") for i in _state["items"] if i.get("status") == "open"}
@@ -202,6 +243,20 @@ def tool_ack(args):
             continue
         if s.startswith("uradi-"):
             skipped.append({"id": s, "why": "uradi zadatak — zatvara se dugmetom ✅ u botu"})
+            continue
+        if s.startswith("cdc-"):
+            if _dc_safe(_dc["commit_ack"], [s]):
+                done.append(s)
+            else:
+                skipped.append({"id": s, "why": "Discord obećanje nije zatvoreno"})
+            continue
+        if s.startswith(("cdm-", "cg-", "cat-")):
+            known = {i.get("id") for i in (_state.get("commitments") or [])}
+            if s in known:
+                _pending_cacks.add(s)
+                done.append(s)
+            else:
+                skipped.append({"id": s, "why": "nepoznato obećanje"})
             continue
         try:
             n = int(s)
@@ -246,9 +301,22 @@ TOOLS = [
          "only_unanswered": {"type": "boolean", "description": "Samo poruke drugih ljudi bez ikakvog odgovora/potvrde."},
          "limit": {"type": "integer", "description": "Max poruka (default 300, najnovije)."}}},
      "annotations": {"readOnlyHint": True}, "fn": tool_get_group_activity},
+    {"name": "get_commitments",
+     "description": "Obećanja bez potvrde: neko je tražio nešto od Vuka (Telegram DM, Telegram grupa ili Discord), "
+                    "Vuk je pristao (ok / aj / važi / može / evo sad / uradiću / on it...), a kasnije u tom razgovoru "
+                    "NIJE napisao da je urađeno (urađeno / done / poslato / bumpovano / ✅...). Za 'nisam siguran da si "
+                    "uradio X'. Zatvaranje: Vukova potvrda u istom razgovoru ili ack sa id-jem stavke.",
+     "inputSchema": {"type": "object", "properties": {
+         "since_hours": {"type": "number", "description": "Koliko sati unazad po Vukovom odgovoru (default 168 = 7 dana, max 168)."},
+         "status": {"type": "string", "enum": ["open", "confirmed", "acked", "all"],
+                    "description": "open (default) = nepotvrđeno; confirmed = Vuk potvrdio; acked = zatvoreno preko ack."},
+         "source": {"type": "string", "enum": ["tg_dm", "tg_group", "discord"]},
+         "min_age_min": {"type": "number", "description": "Samo otvorena koja stoje bar ovoliko minuta."}}},
+     "annotations": {"readOnlyHint": True}, "fn": tool_get_commitments},
     {"name": "ack",
      "description": "Zatvori stavke (kad Vuk kaže da je rešeno ili da se ignoriše). Ne šalje nikakvu poruku. "
-                    "Discord tagovi imaju id oblika dc-<broj>. !uradi zadaci se ovde ne zatvaraju.",
+                    "Discord tagovi imaju id oblika dc-<broj>; obećanja iz get_commitments: cdm-/cg-/cat-/cdc-<broj>. "
+                    "!uradi zadaci se ovde ne zatvaraju.",
      "inputSchema": {"type": "object", "properties": {
          "ids": {"type": "array", "items": {"type": ["integer", "string"]}},
          "note": {"type": "string"}}, "required": ["ids"]},
@@ -332,14 +400,16 @@ def register(app, web, bridge_token_ok):
         # acks koje lv-tg potvrdi da je primenio sklanjamo iz reda
         for n in data.get("applied_acks") or []:
             _pending_acks.discard(n)
+        for n in data.get("applied_commit_acks") or []:
+            _pending_cacks.discard(n)
         for g in data.get("group_msgs") or []:
             if isinstance(g, dict) and g.get("id") is not None:
                 _groups[int(g["id"])] = g
         _prune_groups(time.time())
         _state.update(generated=data.get("generated"), received=time.time(),
                       items=data.get("items") or [], tasks=data.get("tasks") or [],
-                      work_hours=data.get("work_hours"))
-        return web.json_response({"ok": True, "acks": sorted(_pending_acks),
+                      work_hours=data.get("work_hours"), commitments=data.get("commitments"))
+        return web.json_response({"ok": True, "acks": sorted(_pending_acks), "commit_acks": sorted(_pending_cacks),
                                   "group_cursor": max(_groups) if _groups else 0})
 
     app.router.add_route("*", "/mcp/{token}", mcp)

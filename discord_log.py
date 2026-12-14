@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 import discord
 
 import attention_relay as ar
+import commitments as cm
 
 KEEP_DAYS = 7
 BACKFILL_H = 48
@@ -43,6 +44,7 @@ def _conn():
     c.execute("CREATE INDEX IF NOT EXISTS dc_log_ch_ts ON dc_log(channel_id, ts)")
     c.execute("CREATE INDEX IF NOT EXISTS dc_log_ts ON dc_log(ts)")
     c.execute("CREATE TABLE IF NOT EXISTS dc_acks (msg_id INTEGER PRIMARY KEY, ts REAL)")
+    c.execute("CREATE TABLE IF NOT EXISTS dc_commit_acks (cid TEXT PRIMARY KEY, ts REAL)")
     return c
 
 
@@ -277,6 +279,51 @@ def ack(ids):
     return done
 
 
+# ---------------------------------------------------------------- obećanja (Vuk: "ok/on it" bez potvrde)
+_commit_cache = {"ts": 0, "items": []}
+
+
+def commitments():
+    now = time.time()
+    if now - _commit_cache["ts"] < 90:
+        return _commit_cache["items"]
+    cut = now - KEEP_DAYS * 86400
+    c = _conn()
+    chans = [r[0] for r in c.execute("SELECT DISTINCT channel_id FROM dc_log WHERE is_vuk=1 AND ts>=?", (cut,))]
+    acks = {r[0]: r[1] for r in c.execute("SELECT cid, ts FROM dc_commit_acks")}
+    items = []
+    for cid in chans:
+        rows = c.execute("SELECT msg_id, channel, author, is_vuk, is_bot, text, media, reply_to, tags_vuk, tag_role, ts, link "
+                         "FROM dc_log WHERE channel_id=? AND ts>=? ORDER BY ts, msg_id", (cid, cut - 86400)).fetchall()
+        msgs = [{"key": r[0], "msg_id": r[0], "from": r[2], "is_vuk": r[3], "is_bot": r[4], "text": r[5], "media": r[6],
+                 "reply_to": r[7], "mentions_vuk": bool(r[8] or r[9]), "ts": r[10], "link": r[11]} for r in rows]
+        name = rows[-1][1] if rows else str(cid)
+        for it in cm.detect(msgs, "group", name, "cdc-", ar._fmt):
+            it["source"] = "discord"
+            if it["id"] in acks and it["status"] == "open":
+                it["status"] = "acked"
+                it["acked_time"] = ar._fmt(acks[it["id"]])
+            items.append(cm.public(it, now))
+    c.close()
+    _commit_cache.update(ts=now, items=items)
+    return items
+
+
+def commit_ack(ids):
+    done = []
+    c = _conn()
+    for s in ids:
+        s = str(s)
+        if s.startswith("cdc-"):
+            c.execute("INSERT OR IGNORE INTO dc_commit_acks VALUES (?,?)", (s, time.time()))
+            done.append(s)
+    c.commit()
+    c.close()
+    if done:
+        _commit_cache["ts"] = 0
+    return done
+
+
 # ---------------------------------------------------------------- MCP alati
 def _meta():
     b = _backfill_state
@@ -404,5 +451,5 @@ def setup(bot, guild_id, db_path, vuk_id, role_id):
     bot.add_listener(_on_message, "on_message")
     bot.add_listener(_on_raw_edit, "on_raw_message_edit")
     bot.add_listener(_on_ready, "on_ready")
-    ar.add_discord(TOOLS, open_items, digest_items, ack)
+    ar.add_discord(TOOLS, open_items, digest_items, ack, commitments, commit_ack)
     print(f"[DCLOG] Discord log aktivan → {db_path}", flush=True)
