@@ -7715,8 +7715,16 @@ class CoverReqDecisionView(ReqDecisionView):
         n = conn.execute("SELECT COUNT(*) AS c FROM cover_ask WHERE req_id=?", (req["id"],)).fetchone()["c"]
         conn.close()
         try:
+            miss = "susednu smenu"
+            try:
+                _sh = {"grave": "graveyard", "after": "afternoon"}.get((req.get("shift") or "").lower(), (req.get("shift") or "").lower())
+                _ai, _as = _adjacent_shift(req["date"], _sh, -1 if req.get("cover_type") == "late" else +1)
+                miss = f"**{_as} {datetime.strptime(_ai, '%Y-%m-%d').strftime('%d.%m')}**"
+            except Exception:
+                pass
             await interaction.channel.send(f"📨 Upit za cover poslat ({interaction.user.mention}) — {n} tiketa." if n else
-                                           "⚠️ Upit nije poslat — nema sačuvanog rasporeda za susednu smenu.",
+                                           f"⚠️ Upit nije poslat — nema učitanog rasporeda za {miss}. Na Telegramu reply na taj raspored sa "
+                                           f"`!sload` (samo učita, ništa ne šalje) ili `!schedule`, pa klikni 📨 Pošalji upit ponovo.",
                                            allowed_mentions=discord.AllowedMentions.none())
         except Exception:
             pass
