@@ -2582,17 +2582,36 @@ def _tq_is_ticket(channel):
 
 
 async def _tq_send(payload):
+    typ = payload.get("type")
     if not TQ_URL:
+        print(f"[TQ] {typ}: TICKET_AI_URL nije podešen — ne šaljem", flush=True)
         return
     import aiohttp
     payload = {"token": TQ_TOKEN, **payload}
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as s:
             async with s.post(TQ_URL, json=payload, headers={"X-Bridge-Token": TQ_TOKEN}) as resp:
-                if resp.status >= 300:
-                    print("[TQ] forward HTTP", resp.status, flush=True)
+                if resp.status >= 300 or typ not in ("message",):
+                    body = (await resp.text())[:200]
+                    print(f"[TQ] {typ} → {TQ_URL} HTTP {resp.status} {body}", flush=True)
     except Exception as e:
-        print("[TQ] forward fail:", e, flush=True)
+        print(f"[TQ] {typ} → {TQ_URL} fail: {type(e).__name__}: {e}", flush=True)
+
+
+async def tq_selftest_once():
+    """Jednokratno posle deploya: probni cover_accepted (test:true) da Bogi vidi da li stiže."""
+    if get_state("tq_cover_selftest_v1"):
+        return
+    set_state("tq_cover_selftest_v1", "1")
+    tok = TQ_TOKEN or ""
+    print(f"[TQ] selftest: url={TQ_URL!r} token_len={len(tok)} token_tail={tok[-3:] if tok else ''}", flush=True)
+    await _tq_send({
+        "type": "cover_accepted", "test": True,
+        "channel_id": "0", "message_id": "0",
+        "accepter_name": "TEST (lv-clean selftest)", "requester_name": "TEST",
+        "shift": "main", "date": _local_now().strftime("%d.%m.%Y"),
+        "kind": "early_leave", "minutes": 0, "models": ["TEST"],
+    })
 
 
 async def tq_forward_message(message):
@@ -9210,6 +9229,7 @@ async def on_ready():
             cmds = await tree.sync()
             print(f"synced {len(cmds)} globalnih slash komandi")
         print(f"✅ logged in as {bot.user}")
+        asyncio.create_task(tq_selftest_once())
         # 10.12.2026: podsetnici za off/cover ISKLJUČENI (Vuk) — off_day_reminder, off_confirm_reminder, cover_reminder
         if REQ_REMINDERS_ON and not off_day_reminder_loop.is_running():
             off_day_reminder_loop.start()
