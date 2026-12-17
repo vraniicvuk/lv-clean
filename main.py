@@ -7025,6 +7025,13 @@ def _req_get_by_msg(msg_id):
     return dict(row) if row else None
 
 
+def _req_get_by_id(req_id):
+    conn = _db()
+    row = conn.execute("SELECT * FROM lv_requests WHERE id=?", (req_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
 def _req_set(req_id, **fields):
     cols = ", ".join(f"{k}=?" for k in fields)
     conn = _db()
@@ -7324,6 +7331,34 @@ class CoverAskView(discord.ui.View):
             )
         except Exception as e:
             print("[COVER-ASK] edit fail:", e, flush=True)
+        # Bogijev ticket AI: javi prihvatanje covera (jednom po prihvatanju)
+        try:
+            rq = await asyncio.to_thread(_req_get_by_id, row["req_id"]) or {}
+            sh = (rq.get("shift") or "").lower()
+            sh = {"grave": "graveyard", "after": "afternoon"}.get(sh, sh)
+            try:
+                d_txt = datetime.strptime(rq.get("date") or "", "%Y-%m-%d").strftime("%d.%m.%Y")
+            except Exception:
+                d_txt = rq.get("date") or ""
+            try:
+                mins = int(rq.get("minutes"))
+            except Exception:
+                mins = None
+            asyncio.create_task(_tq_send({
+                "type": "cover_accepted",
+                "channel_id": str(interaction.channel_id),
+                "message_id": str(interaction.message.id),
+                "accepter_name": interaction.user.display_name,
+                "requester_name": p.get("req_name") or "",
+                "shift": sh,
+                "date": d_txt,
+                "kind": "late_start" if rq.get("cover_type") == "late" else "early_leave",
+                "minutes": mins,
+                "models": models + extra,
+            }))
+            print(f"[COVER-ASK] req {row['req_id']}: cover_accepted → ticket AI ({interaction.user.display_name})", flush=True)
+        except Exception as e:
+            print("[COVER-ASK] tq notify fail:", e, flush=True)
         req_ch = bot.get_channel(int(p.get("req_channel") or 0))
         if req_ch:
             try:
