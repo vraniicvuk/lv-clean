@@ -6445,6 +6445,7 @@ async def start_bridge_server():
     app.router.add_post("/roles", handle_roles)
     app.router.add_post("/qcmove", handle_qcmove)
     app.router.add_post("/qcleave", handle_qcleave)
+    app.router.add_post("/setnick", handle_setnick)
     app.router.add_post("/qcteam", handle_qcteam)
     app.router.add_get("/reassigns_xlsx", handle_reassigns_xlsx)
     import attention_relay  # Claude Duet MCP (podaci stižu od lv-tg)
@@ -8456,6 +8457,45 @@ async def _qcleave_ticket(guild, uid, ime):
     except Exception as e:
         print("[QCLEAVE] ticket fail:", ime, e, flush=True)
         return {"ticket_ok": False, "ticket_error": f"{type(e).__name__}"}
+
+
+async def handle_setnick(request):
+    """POST /setnick {handle, nick} (Bogijev bot): novi chatter iz forme kursa → nadimak na serveru = nick iz Velveta."""
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not _qc_token_ok(request, data):
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    guild = bot.get_guild(int(GUILD_ID)) if GUILD_ID else None
+    if not guild:
+        return web.json_response({"ok": False, "error": "no guild"}, status=500)
+    handle = str(data.get("handle", "")).strip().lstrip("@").lower()
+    nick = str(data.get("nick", "")).strip()[:32]
+    if not handle or not nick:
+        return web.json_response({"ok": False, "error": "handle and nick required"}, status=400)
+    member = None
+    try:
+        for m in await guild.query_members(query=handle, limit=10):
+            if m.name.lower() == handle:
+                member = m
+                break
+    except Exception as e:
+        print(f"[SETNICK] query_members fail: {e}", flush=True)
+    if member is None:
+        member = next((m for m in guild.members if m.name.lower() == handle), None)
+    if member is None:
+        print(f"[SETNICK] @{handle} nije na serveru", flush=True)
+        return web.json_response({"ok": True, "found": False})
+    if member.nick == nick:
+        return web.json_response({"ok": True, "found": True, "changed": False})
+    try:
+        await member.edit(nick=nick, reason="LV kurs: nick iz forme")
+    except Exception as e:
+        print(f"[SETNICK] @{handle} → {nick} fail: {e}", flush=True)
+        return web.json_response({"ok": False, "found": True, "error": type(e).__name__})
+    print(f"[SETNICK] @{handle} → {nick}", flush=True)
+    return web.json_response({"ok": True, "found": True, "changed": True})
 
 
 async def handle_qcleave(request):
