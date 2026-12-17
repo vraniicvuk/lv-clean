@@ -8265,6 +8265,7 @@ async def handle_newhire(request):
             res["nickname"] = {"ok": True, "dry": f"{member.display_name} → {nick}"}
         else:
             if member.nick != nick:
+                print(f"[NEWHIRE] nick {member.name}: '{member.nick}' → '{nick[:32]}'", flush=True)
                 await member.edit(nick=nick[:32], reason="newhire")
             res["nickname"] = {"ok": True}
     except discord.Forbidden:
@@ -8488,14 +8489,15 @@ async def handle_setnick(request):
         print(f"[SETNICK] @{handle} nije na serveru", flush=True)
         return web.json_response({"ok": True, "found": False})
     if member.nick == nick:
-        return web.json_response({"ok": True, "found": True, "changed": False})
+        print(f"[SETNICK] @{handle}: već je '{nick}' (changed:false)", flush=True)
+        return web.json_response({"ok": True, "found": True, "changed": False, "nick": member.nick})
     try:
         await member.edit(nick=nick, reason="LV kurs: nick iz forme")
     except Exception as e:
         print(f"[SETNICK] @{handle} → {nick} fail: {e}", flush=True)
         return web.json_response({"ok": False, "found": True, "error": type(e).__name__})
-    print(f"[SETNICK] @{handle} → {nick}", flush=True)
-    return web.json_response({"ok": True, "found": True, "changed": True})
+    print(f"[SETNICK] @{handle}: '{member.nick}' → '{nick}'", flush=True)
+    return web.json_response({"ok": True, "found": True, "changed": True, "nick": nick})
 
 
 async def handle_qcleave(request):
