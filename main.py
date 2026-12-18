@@ -5400,9 +5400,39 @@ async def approvedmultioff(interaction: discord.Interaction, ceter: discord.Memb
         await _announce_override_in_channel(interaction, ceter, range_txt, shift)
 
 
-@tree.command(name="loff", description="Pregled svih off dana po datumima", guild=GUILD_OBJ)
-async def loff(interaction: discord.Interaction):
+def _loff_one(member):
+    """Off dani jednog chattera: rezervisani (danas i dalje) + bio off ovog meseca."""
+    today = _local_now().date()
+    mine = []
+    for e in off_days:
+        if e.get("user_id") != member.id:
+            continue
+        try:
+            mine.append((datetime.strptime(e.get("date") or "", "%Y-%m-%d").date(), e))
+        except Exception:
+            pass
+    mine.sort(key=lambda x: x[0])
+
+    def _ln(d, e):
+        mark = "🛡" if e.get("approved_by") else ("✅" if e.get("confirmed") else "⏳")
+        extra = " ⚠️ treba cover" if e.get("needs_cover") else ""
+        return f"{mark} {d.strftime('%d.%m.%Y')} ({SR_WEEKDAYS[d.weekday()]}) — {e.get('shift') or '?'}{extra}"
+
+    future = [_ln(d, e) for d, e in mine if d >= today]
+    past = [_ln(d, e) for d, e in mine if d < today and d.year == today.year and d.month == today.month]
+    desc = "**Rezervisani off dani:**\n" + ("\n".join(future) if future else "— nema")
+    desc += f"\n\n**Bio/la off ovog meseca ({today.strftime('%m.%Y')}):**\n" + ("\n".join(past) if past else "— nema")
+    emb = discord.Embed(title=f"📅 Off — {member.display_name}", description=desc[:4000], color=0x00b0f4)
+    emb.set_footer(text=f"Ovaj mesec ukupno: {len(past) + sum(1 for d, _ in mine if d >= today and d.month == today.month and d.year == today.year)} · ✅ potvrđen ⏳ čeka 🛡 odobrio manager")
+    return emb
+
+
+@tree.command(name="loff", description="Pregled off dana (svi, ili jedan chatter: rezervisani + ovaj mesec)", guild=GUILD_OBJ)
+@app_commands.describe(ceter="Chatter (opciono) — njegovi rezervisani off dani i kad je bio off ovog meseca")
+async def loff(interaction: discord.Interaction, ceter: discord.Member = None):
     await interaction.response.defer(ephemeral=True)
+    if ceter is not None:
+        return await interaction.followup.send(embed=_loff_one(ceter), ephemeral=True)
     covers = await asyncio.to_thread(approved_covers)
     if not off_days and not covers:
         return await interaction.followup.send("Nema nijednog off dana.", ephemeral=True)
