@@ -3157,6 +3157,17 @@ def parse_schedule(text):
             if current is not None:
                 blocks.append(current)
             targets = []
+            # "TEAM 1 (rema) 1h / TEAM 1 (zeka)" → prvi pokriva prvih 1h, drugi ostatak smene
+            split_min = None
+            _ms = list(token_re.finditer(ln))
+            if len(_ms) >= 2:
+                _gap = ln[_ms[0].end():_ms[1].start()]
+                _dm = re.search(r"(\d+(?:[.,]\d+)?)\s*(h|sat[a-z]*|min|m)\b", _gap, re.IGNORECASE)
+                if _dm:
+                    _v = float(_dm.group(1).replace(",", "."))
+                    split_min = int(round(_v if _dm.group(2).lower().startswith("m") else _v * 60))
+                    if not (0 < split_min < 8 * 60):
+                        split_min = None
             for raw_label, raw_name in token_re.findall(ln):
                 label = raw_label.strip()
                 name = raw_name.strip()
@@ -3166,7 +3177,7 @@ def parse_schedule(text):
                     nm = re.search(r"\d+", label)
                     num = nm.group(0) if nm else None
                     targets.append({"kind": "team", "num": num, "name": None, "chatter": name})
-            current = {"header": ln.strip(), "targets": targets, "models": []}
+            current = {"header": ln.strip(), "targets": targets, "models": [], "split_min": split_min}
         else:
             if current is not None:
                 for p in re.split(r"/", ln):
@@ -3220,6 +3231,10 @@ def format_channel_schedule(info):
             parts.append(f"prvi deo {shift_label} smene")
         elif part == "second":
             parts.append(f"drugi deo {shift_label} smene")
+        elif part and part.startswith("first:"):
+            parts.append(f"prvih {part[6:]} {shift_label} smene")
+        elif part and part.startswith("second:"):
+            parts.append(f"{shift_label} smena posle prvih {part[7:]}")
         else:
             parts.append(shift_label)
     if date_str:
@@ -3282,6 +3297,10 @@ async def route_schedule(guild, text, check_channel=None, dry_run=False):
             part = None
             if len(block["targets"]) > 1:
                 part = "first" if i == 0 else "second"
+                if block.get("split_min"):
+                    _h = block["split_min"] / 60
+                    _ht = f"{_h:g}h" if block["split_min"] % 30 == 0 else f"{block['split_min']} min"
+                    part = f"first:{_ht}" if i == 0 else f"second:{_ht}"
 
             info = {"models": models, "date": date_str, "mentions": mentions, "shift": shift, "part": part}
             try:
@@ -3293,12 +3312,15 @@ async def route_schedule(guild, text, check_channel=None, dry_run=False):
 
     first_half = []
     second_half = []
+    splits = {}   # split_min → chatteri koji ulaze posle prvih N min (umesto standardne 2. 4h polovine)
     for block in blocks:
         targets = block["targets"]
         for i, target in enumerate(targets):
             names = extract_chatters(target["chatter"])
             if len(targets) == 1 or i == 0:
                 first_half.extend(names)
+            elif block.get("split_min"):
+                splits.setdefault(block["split_min"], []).extend(names)
             else:
                 second_half.extend(names)
 
@@ -3328,6 +3350,7 @@ async def route_schedule(guild, text, check_channel=None, dry_run=False):
         "skipped": skipped,
         "check_line": check_line,
         "check_line_second": check_line_second,
+        "splits": [{"offset_min": k, "chatters": ", ".join(_dedupe(v))} for k, v in sorted(splits.items()) if v],
     }
 
 
