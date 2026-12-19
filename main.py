@@ -7583,7 +7583,89 @@ _COVER_NO_ASK = set()  # req id-jevi odobreni dugmetom "Nađen cover" → bez co
 def _cpend_db():
     conn = _sched_db()
     conn.execute("CREATE TABLE IF NOT EXISTS cover_pending (req_id INTEGER PRIMARY KEY, created_at TEXT)")
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(cover_pending)").fetchall()}
+    if "msg_id" not in cols:
+        conn.execute("ALTER TABLE cover_pending ADD COLUMN msg_id INTEGER")
+    if "ch_id" not in cols:
+        conn.execute("ALTER TABLE cover_pending ADD COLUMN ch_id INTEGER")
     return conn
+
+
+def _cpend_row(req_id=None, msg_id=None):
+    conn = _cpend_db()
+    if msg_id is not None:
+        r = conn.execute("SELECT * FROM cover_pending WHERE msg_id=?", (msg_id,)).fetchone()
+    else:
+        r = conn.execute("SELECT * FROM cover_pending WHERE req_id=?", (req_id,)).fetchone()
+    conn.close()
+    return dict(r) if r else None
+
+
+def _cpend_set_msg(req_id, ch_id, msg_id):
+    conn = _cpend_db()
+    conn.execute("UPDATE cover_pending SET ch_id=?, msg_id=? WHERE req_id=?", (ch_id, msg_id, req_id))
+    conn.commit()
+    conn.close()
+
+
+class CoverPendingView(discord.ui.View):
+    """Na poruci "upit čeka raspored": 🤝 Nađen cover → upit se NE šalje kolegama."""
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Nađen cover (ne šalji upit)", emoji="🤝", style=discord.ButtonStyle.primary, custom_id="cpend_found")
+    async def found(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not (any(r.id == REQ_MANAGER_ROLE_ID for r in getattr(interaction.user, "roles", [])) or _is_super(interaction.user)):
+            return await interaction.response.send_message("❌ Samo manager rola.", ephemeral=True)
+        row = await asyncio.to_thread(_cpend_row, None, interaction.message.id)
+        if not row:
+            await interaction.response.edit_message(view=None)
+            return
+        await asyncio.to_thread(_cpend_del, row["req_id"])
+        _COVER_NO_ASK.add(row["req_id"])
+        print(f"[COVER-PEND] req {row['req_id']}: nađen cover ({interaction.user}) — upit otkazan", flush=True)
+        await interaction.response.edit_message(
+            content=interaction.message.content + f"\n\n🤝 Cover nađen po dogovoru ({interaction.user.mention}) — upit se **neće** slati kolegama.",
+            view=None, allowed_mentions=discord.AllowedMentions.none())
+
+
+async def cover_pending_notice(guild, req, miss_txt=None):
+    """Poruka sa dugmetom 🤝 u tiketu zahteva (jednom po zahtevu)."""
+    row = await asyncio.to_thread(_cpend_row, req["id"])
+    if not row or row.get("msg_id"):
+        return
+    ch = guild.get_channel(int(req["channel_id"])) if req.get("channel_id") else None
+    if not ch:
+        return
+    if not miss_txt:
+        try:
+            sh = {"grave": "graveyard", "after": "afternoon"}.get((req.get("shift") or "").lower(), (req.get("shift") or "").lower())
+            ai, ash = _adjacent_shift(req["date"], sh, -1 if req.get("cover_type") == "late" else +1)
+            miss_txt = f"**{ash} {datetime.strptime(ai, '%Y-%m-%d').strftime('%d.%m')}**"
+        except Exception:
+            miss_txt = "susednu smenu"
+    try:
+        m = await ch.send(
+            f"⏳ Upit za cover za <@{req['user_id']}> ({datetime.strptime(req['date'], '%Y-%m-%d').strftime('%d.%m')}) čeka raspored za {miss_txt} "
+            f"i ide kolegama **automatski** čim se raspored učita.\nAko je cover već dogovoren, klikni 🤝 — upit se tada ne šalje.",
+            view=CoverPendingView(), allowed_mentions=discord.AllowedMentions.none())
+        await asyncio.to_thread(_cpend_set_msg, req["id"], ch.id, m.id)
+    except Exception as e:
+        print("[COVER-PEND] notice fail:", e, flush=True)
+
+
+async def _cpend_close_notice(guild, req_id, note):
+    row = await asyncio.to_thread(_cpend_row, req_id)
+    if not row or not row.get("msg_id") or not row.get("ch_id"):
+        return
+    ch = guild.get_channel(int(row["ch_id"]))
+    if not ch:
+        return
+    try:
+        m = await ch.fetch_message(int(row["msg_id"]))
+        await m.edit(content=m.content + f"\n\n{note}", view=None)
+    except Exception:
+        pass
 
 
 def _cpend_add(req_id):
@@ -7653,6 +7735,7 @@ async def cover_pending_run(guild=None):
             conn.close()
             if not n:
                 continue
+            await _cpend_close_notice(guild, rid, f"📨 Raspored učitan — upit poslat ({n} tiketa).")
             await asyncio.to_thread(_cpend_del, rid)
             print(f"[COVER-PEND] req {rid}: raspored stigao → upit poslat ({n})", flush=True)
             ch = guild.get_channel(int(req["channel_id"])) if req.get("channel_id") else None
@@ -7802,7 +7885,8 @@ class ReqDecisionView(discord.ui.View):
 
         await asyncio.to_thread(_req_set, req["id"], status="approved", decided_by=interaction.user.id)
         try:
-            await asyncio.to_thread(_cpend_del, req["id"])   # odobreno bez upita / nađen cover → ne šalji upit iz reda
+            if req.get("kind") == "cover" and await asyncio.to_thread(_cpend_row, req["id"]):
+                asyncio.create_task(cover_pending_notice(interaction.guild, req))   # upit i dalje čeka raspored; 🤝 ga otkazuje
         except Exception:
             pass
         if req.get("kind") in ("off", "multioff"):
@@ -7854,6 +7938,7 @@ class ReqDecisionView(discord.ui.View):
             return
         await asyncio.to_thread(_req_set, req["id"], status="denied", decided_by=interaction.user.id)
         try:
+            await _cpend_close_notice(interaction.guild, req["id"], "❌ Zahtev odbijen — upit se ne šalje.")
             await asyncio.to_thread(_cpend_del, req["id"])
         except Exception:
             pass
@@ -7920,10 +8005,10 @@ class CoverReqDecisionView(ReqDecisionView):
                 pass
             if not n:
                 await asyncio.to_thread(_cpend_add, req["id"])
-            await interaction.channel.send(f"📨 Upit za cover poslat ({interaction.user.mention}) — {n} tiketa." if n else
-                                           f"⏳ Raspored za {miss} još nije učitan — upit je **zapamćen** i ide automatski čim se raspored učita "
-                                           f"(`!schedule`, `!sload` ili napisan na Telegramu).",
-                                           allowed_mentions=discord.AllowedMentions.none())
+                await cover_pending_notice(interaction.guild, req, miss)
+            else:
+                await interaction.channel.send(f"📨 Upit za cover poslat ({interaction.user.mention}) — {n} tiketa.",
+                                               allowed_mentions=discord.AllowedMentions.none())
         except Exception:
             pass
 
@@ -7932,6 +8017,10 @@ class CoverReqDecisionView(ReqDecisionView):
         req0 = await asyncio.to_thread(_req_get_by_msg, interaction.message.id)
         if req0 and req0.get("kind") == "cover" and req0.get("status") == "pending":
             _COVER_NO_ASK.add(req0["id"])
+            try:
+                await asyncio.to_thread(_cpend_del, req0["id"])
+            except Exception:
+                pass
         await self.approve.callback(interaction)
         try:
             if req0 and req0.get("status") == "pending":
@@ -9381,7 +9470,16 @@ async def on_ready():
         asyncio.create_task(tq_selftest_once())
         try:
             await asyncio.to_thread(cover_pending_backfill)
-            asyncio.create_task(cover_pending_run())
+
+            async def _cpend_start():
+                await cover_pending_run()
+                g = bot.get_guild(int(GUILD_ID)) if GUILD_ID else None
+                if g:
+                    for rid in await asyncio.to_thread(_cpend_list):
+                        rq = await asyncio.to_thread(_req_get_by_id, rid)
+                        if rq:
+                            await cover_pending_notice(g, rq)
+            asyncio.create_task(_cpend_start())
         except Exception as e:
             print("[COVER-PEND] start fail:", e, flush=True)
         # 10.12.2026: podsetnici za off/cover ISKLJUČENI (Vuk) — off_day_reminder, off_confirm_reminder, cover_reminder
@@ -9454,6 +9552,7 @@ async def _setup_hook():
     bot.add_view(TestReviewView())
     bot.add_view(ReqDecisionView())
     bot.add_view(CoverReqDecisionView())
+    bot.add_view(CoverPendingView())
     bot.add_view(VukAwayView())
     bot.add_view(CoverAskView())
     bot.add_view(ShiftPickView())
