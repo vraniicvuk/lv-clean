@@ -2710,12 +2710,21 @@ async def handle_tq_post(request):
     return await _tq_post(data, answer=False, take=bool(data.get("take", True)), cancel=bool(data.get("cancel", False)))
 
 
+# Bogi: announcement kanali timova (FIX & PUSH nedeljom, tag TEAM role) — /post dozvoljen i ovde, ne samo u tiketima
+TQ_POST_EXTRA_CHANNELS = {
+    1520383934033039483, 1520417679716913292, 1520417711757197392, 1520417730216329216,
+    1520417752630956082, 1520418649922338866, 1520418705392275608, 1520418726569316533,
+    1520418745544081531, 1520418766654144633, 1520418787004776668, 1562218254188023848,
+    1565756400934588478,
+}
+
+
 async def _tq_post(data, answer, take, cancel=False):
     try:
         ch = bot.get_channel(int(data.get("channel_id"))) or await bot.fetch_channel(int(data.get("channel_id")))
     except Exception:
         return web.json_response({"ok": False, "error": "channel not found"}, status=404)
-    if not _tq_is_ticket(ch):
+    if not _tq_is_ticket(ch) and getattr(ch, "id", None) not in TQ_POST_EXTRA_CHANNELS:
         return web.json_response({"ok": False, "error": "dozvoljeno samo u tiket kanalima"}, status=403)
     text = (data.get("text") or "").strip()
     if not text:
