@@ -2235,7 +2235,7 @@ Molimo te da budes strpljiv i da bez obzira da li imao ili nemao iskustva, prati
 
 Prvo polazis od pregledavanja svih kanala na telegramu u folderu LV start: 
 
-https://t.me/addlist/s2nHCQZUNXI0OTY0
+https://t.me/addlist/v2tLzT2C_cs4M2I0
 
 i zatim ces odraditi 2 kratka testa koja se ticu osnovnih i tehnickih pitanja.
 
