@@ -3685,25 +3685,22 @@ class ReassignActionsView(discord.ui.View):
         await interaction.edit_original_response(content="✅ Reassign poslat.", view=None)
 
 
-TIP_SHORT_NAME_MAX = 3  # tip: ime fana 1–3 slova → obavezan i fanov @
 TIP_HANDLE_HINT = "Klikni na fanovo ime u četu i kopiraj njegov @ koji stoji pored imena."
 
 
 def _tip_fan_check(name, handle):
-    """Vraća (fan_label, err). Za kratko ime (1–3 slova) traži @ fana."""
+    """Vraća (fan_label, err). Za tip je fanov @ uvek obavezan."""
     name = (name or "").strip()
     handle = (handle or "").strip().lstrip("@").strip()
-    if len(name.replace(" ", "")) <= TIP_SHORT_NAME_MAX:
-        if not handle:
-            return None, (f"❌ Ime fana `{name}` je prekratko (1–{TIP_SHORT_NAME_MAX} slova) — upiši i fanov **@**.\n"
-                          f"💡 {TIP_HANDLE_HINT}")
-        if " " in handle or len(handle) < 2:
-            return None, f"❌ `@{handle}` ne izgleda kao fanov @. 💡 {TIP_HANDLE_HINT}"
-    return (f"{name} (@{handle})" if handle else name), None
+    if not handle:
+        return None, f"❌ Upiši i fanov **@** (obavezno za tip reassign).\n💡 {TIP_HANDLE_HINT}"
+    if " " in handle or len(handle) < 2:
+        return None, f"❌ `@{handle}` ne izgleda kao fanov @. 💡 {TIP_HANDLE_HINT}"
+    return f"{name} (@{handle})", None
 
 
 def _tip_handle_input():
-    return TextInput(label="Fan's @ (obavezno ako je ime 1–3 slova)", required=False, max_length=100,
+    return TextInput(label="Fan's @ (obavezno)", required=True, max_length=100,
                      placeholder="klikni na ime fana u četu → kopiraj @ pored imena")
 
 
@@ -9475,7 +9472,7 @@ CHELP_TEXT = (
     "`/shiftchange` — zamena smene sa kolegom za jedan dan (samo u tiketu, menadžer odobrava)\n"
     "`/shiftswap` — promena SVOJE smene za jedan dan, bez kolege (samo u tiketu, odobrava supervisor/manager)\n"
     "`/reassign` — samo za zaostale reassignove iz novembra (za nove datume više ne radi)\n"
-    "`/tipreassign` — prijava reassign TIPA, isto kao /reassign (samo u reassign kanalima)\n"
+    "`/tipreassign` — prijava reassign TIPA, isto kao /reassign (samo u reassign kanalima); fanov @ je uvek obavezan\n"
     "`/farm` — forma za farm unos\n"
     "`/crmtest` — link za CRM test\n"
     "`/test` — pokreće test (45 min, radi se odmah)\n"
