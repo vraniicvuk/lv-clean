@@ -1587,6 +1587,7 @@ QC_PEOPLE = {
     # 410482844469821470: "ticket-razor",   # od 04.12.2026 ne radi QC
     # 198739070665359361: "ticket-ikachu",  # od 04.12.2026 ne radi QC
 }
+QC_COMPLIANCE_ON = False  # od 22.12.2026 ugašeno — /qc se više ne koristi, nema opomena/penala za /qc
 QC_MIN_PER_DAY = 1
 QC_PERIOD_DAYS = 2  # provera na svaka 2 dana (period = 2 radna dana)
 QC_PERIOD_ANCHOR = "2026-12-06"  # prvi 2-dnevni period: 06.12 + 07.12
@@ -1699,6 +1700,8 @@ def _qc_ticket(guild, user_id):
 
 @tasks.loop(minutes=5)
 async def qc_compliance_loop():
+    if not QC_COMPLIANCE_ON:
+        return
     now = _local_now()
     try:
         await qc_recheck_misses()
