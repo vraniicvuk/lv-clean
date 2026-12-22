@@ -3335,6 +3335,12 @@ def parse_schedule(text):
                     split_min = int(round(_v if _dm.group(2).lower().startswith("m") else _v * 60))
                     if not (0 < split_min < 8 * 60):
                         split_min = None
+            # "... / TEAM 6 (nemac) od 22h" → drugi ulazi u tačno vreme (između može biti rupa bez chattera)
+            entry_at = None
+            if len(_ms) >= 2:
+                _em = re.search(r"\bod\s*(\d{1,2})(?:[:.](\d{2}))?\s*h?", ln[_ms[1].end():], re.IGNORECASE)
+                if _em and int(_em.group(1)) < 24:
+                    entry_at = (int(_em.group(1)), int(_em.group(2) or 0))
             for raw_label, raw_name in token_re.findall(ln):
                 label = raw_label.strip()
                 name = raw_name.strip()
@@ -3344,7 +3350,8 @@ def parse_schedule(text):
                     nm = re.search(r"\d+", label)
                     num = nm.group(0) if nm else None
                     targets.append({"kind": "team", "num": num, "name": None, "chatter": name})
-            current = {"header": ln.strip(), "targets": targets, "models": [], "split_min": split_min}
+            current = {"header": ln.strip(), "targets": targets, "models": [], "split_min": split_min,
+                       "first_min": split_min, "entry_at": entry_at}
         else:
             if current is not None:
                 for p in re.split(r"/", ln):
@@ -3402,6 +3409,8 @@ def format_channel_schedule(info):
             parts.append(f"prvih {part[6:]} {shift_label} smene")
         elif part and part.startswith("second:"):
             parts.append(f"{shift_label} smena posle prvih {part[7:]}")
+        elif part and part.startswith("from:"):
+            parts.append(f"{shift_label} smena od {part[5:]}")
         else:
             parts.append(shift_label)
     if date_str:
@@ -3424,6 +3433,13 @@ async def route_schedule(guild, text, check_channel=None, dry_run=False):
     meta = parse_schedule_meta(text)
     date_str = meta.get("date") if meta else None
     shift = meta.get("shift") if meta else None
+    _sh_start = {"main": 2, "graveyard": 10, "afternoon": 18}.get(shift or "")
+    for _b in blocks:
+        # "od 22h" kod drugog chattera → ulaz računa od početka smene (240 min = obična 2. polovina)
+        if _b.get("entry_at") and _sh_start is not None:
+            _off = (_b["entry_at"][0] * 60 + _b["entry_at"][1] - _sh_start * 60) % 1440
+            if 0 < _off < 8 * 60:
+                _b["split_min"] = None if _off == 240 else _off
     try:
         _sched_store(guild, meta, blocks)  # za cover-ask (ko je u kojoj smeni/timu)
     except Exception as e:
@@ -3464,9 +3480,11 @@ async def route_schedule(guild, text, check_channel=None, dry_run=False):
             part = None
             if len(block["targets"]) > 1:
                 part = "first" if i == 0 else "second"
-                if block.get("split_min"):
-                    _h = block["split_min"] / 60
-                    _ht = f"{_h:g}h" if block["split_min"] % 30 == 0 else f"{block['split_min']} min"
+                _fm = block.get("first_min") if i == 0 else block.get("split_min")
+                if block.get("entry_at") and i > 0 and _sh_start is not None:
+                    part = "from:%02d:%02d" % block["entry_at"]
+                elif _fm:
+                    _ht = f"{_fm / 60:g}h" if _fm % 30 == 0 else f"{_fm} min"
                     part = f"first:{_ht}" if i == 0 else f"second:{_ht}"
 
             info = {"models": models, "date": date_str, "mentions": mentions, "shift": shift, "part": part}
