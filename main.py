@@ -2877,7 +2877,7 @@ class StolenModal(Modal):
             self.add_item(x)
 
     async def on_submit(self, interaction: discord.Interaction):
-        val, err = _validate_sale(self.amount.value)
+        val, err = _validate_sale(self.amount.value, max_val=None)  # /stolen: bez limita (više prodaja iz jednog četa)
         if err:
             return await interaction.response.send_message(err, ephemeral=True)
         await interaction.response.send_message("✅ Prijava je poslata, supervizor i manager će je pregledati.", ephemeral=True)
@@ -4784,7 +4784,7 @@ async def listundone(interaction: discord.Interaction, ceter: str):
 MAX_SALE = 200.0
 
 
-def _validate_sale(raw):
+def _validate_sale(raw, max_val=MAX_SALE):
     """Vraća (iznos, greška). Iznos preko MAX_SALE se odbija da se unos proveri još jednom."""
     txt = str(raw or "").strip()
     cleaned = txt.replace("$", "").replace(",", ".").replace(" ", "")
@@ -4794,9 +4794,9 @@ def _validate_sale(raw):
         return None, f"❌ Iznos `{txt}` nije broj. Unesi npr. `120` ili `120.5`."
     if val <= 0:
         return None, f"❌ Iznos mora biti veći od 0 (uneo si `{txt}`)."
-    if val > MAX_SALE:
+    if max_val is not None and val > max_val:
         return None, (
-            f"⚠️ Uneo si **${val:,.2f}**, što je više od ${MAX_SALE:,.0f}.\n"
+            f"⚠️ Uneo si **${val:,.2f}**, što je više od ${max_val:,.0f}.\n"
             "Proveri još jednom unos pa probaj ponovo. Ako je iznos stvarno toliki, javi menadžeru."
         )
     return val, None
