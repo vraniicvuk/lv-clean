@@ -2739,6 +2739,9 @@ async def _tq_post(data, answer, take, cancel=False):
         except Exception:
             ref = None
     view = TicketAnswerView(take=take, answer=answer, cancel=cancel) if (take or answer or cancel) else None
+    if data.get("buttons"):
+        view = _sb_view(data["buttons"])  # Bogi /stolen: dugmad koja salje support bot (sb:<id>)
+    files = await _sb_files(data)  # Bogi /stolen: screenshotovi uz poruku
     try:
         msgs = []
         chunks = [text[i:i + 1900] for i in range(0, len(text), 1900)]
@@ -2746,6 +2749,7 @@ async def _tq_post(data, answer, take, cancel=False):
             last = idx == len(chunks) - 1
             m = await ch.send(
                 part,
+                files=files if (last and files) else None,
                 view=view if last else None,
                 reference=ref if idx == 0 else None,
                 allowed_mentions=discord.AllowedMentions(users=True, roles=True, everyone=False, replied_user=False),
@@ -2754,6 +2758,157 @@ async def _tq_post(data, answer, take, cancel=False):
     except Exception as e:
         return web.json_response({"ok": False, "error": f"{type(e).__name__}: {e}"}, status=500)
     return web.json_response({"ok": True, "message_id": msgs[-1], "message_ids": msgs, "cancel": cancel})
+
+
+# ===== /stolen (Bogi 2026-12-22): kolega ti je skinuo prodaju/tip =====
+# /stolen vrsta:sale|tip model:<kreatorka> -> forma (iznos, ko je skinuo, fan's @, razlog) -> support bot ({type:"stolen"}).
+# Dalje sve radi support bot preko /post sa "buttons" (dugmad sb:<id>) i /editpost (skida dugmad kad je reseno).
+# Klik na sb: dugme -> support bot ({type:"sb_button"}) ODMAH odgovara JSON {reply} -> to korisnik vidi (samo on).
+
+def _sb_style(s):
+    return {"success": discord.ButtonStyle.success, "danger": discord.ButtonStyle.danger,
+            "primary": discord.ButtonStyle.primary}.get(str(s or ""), discord.ButtonStyle.secondary)
+
+
+class SBButton(discord.ui.DynamicItem[discord.ui.Button], template=r"sb:(?P<bid>[^|]{1,90})(?P<m>\|m)?"):
+    """Dugme support bota; radi i posle restarta (DynamicItem). '|m' na kraju = prvo forma sa tekstom."""
+    def __init__(self, bid, label="…", emoji=None, style=None, modal=False):
+        super().__init__(discord.ui.Button(label=label, emoji=emoji, style=style or discord.ButtonStyle.secondary,
+                                           custom_id=f"sb:{bid}" + ("|m" if modal else "")))
+        self.bid = bid
+        self.modal = modal
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["bid"], modal=bool(match["m"]))
+
+    async def callback(self, interaction: discord.Interaction):
+        if self.modal:
+            return await interaction.response.send_modal(SBTextModal(self.bid, interaction.message))
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        reply = await _sb_click(interaction, self.bid, interaction.message, "")
+        await interaction.followup.send(reply, ephemeral=True)
+
+
+class SBTextModal(Modal):
+    def __init__(self, bid, message):
+        super().__init__(timeout=None, title="Obrazloženje")
+        self.bid = bid
+        self.message = message
+        self.txt = TextInput(label="Napiši obrazloženje", style=TextStyle.paragraph, required=True, max_length=1000)
+        self.add_item(self.txt)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        reply = await _sb_click(interaction, self.bid, self.message, self.txt.value)
+        await interaction.followup.send(reply, ephemeral=True)
+
+
+async def _sb_files(data):
+    """/post: "files" = linkovi slika (sveze, npr. iz /stolen), "attach_from" = {channel_id, message_id} -> iste slike
+    kao na toj poruci (Discord linkovi isticu, zato se poruka cita ponovo i slike se ponovo salju)."""
+    urls = [str(u) for u in (data.get("files") or [])][:4]
+    src = data.get("attach_from") or {}
+    if src.get("channel_id") and src.get("message_id"):
+        try:
+            sch = bot.get_channel(int(src["channel_id"])) or await bot.fetch_channel(int(src["channel_id"]))
+            smsg = await sch.fetch_message(int(src["message_id"]))
+            urls += [a.url for a in smsg.attachments][:4]
+        except Exception as e:
+            print(f"[SB] attach_from fail: {type(e).__name__}: {e}", flush=True)
+    if not urls:
+        return []
+    import aiohttp
+    out = []
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
+        for i, u in enumerate(urls[:4]):
+            try:
+                async with s.get(u) as r:
+                    if r.status == 200:
+                        ext = (u.split("?")[0].rsplit(".", 1)[-1] or "png")[:4]
+                        out.append(discord.File(io.BytesIO(await r.read()), filename=f"screenshot{i + 1}.{ext}"))
+            except Exception as e:
+                print(f"[SB] slika fail: {type(e).__name__}: {e}", flush=True)
+    return out
+
+
+def _sb_view(buttons):
+    v = discord.ui.View(timeout=None)
+    for b in buttons[:5]:
+        v.add_item(SBButton(str(b.get("id", ""))[:90], label=str(b.get("label", "…"))[:80], emoji=b.get("emoji") or None,
+                            style=_sb_style(b.get("style")), modal=bool(b.get("modal"))))
+    return v
+
+
+async def _sb_click(interaction, bid, message, text):
+    """Javlja klik support botu i vraca njegov odgovor (tekst koji vidi samo onaj ko je kliknuo)."""
+    if not TQ_URL:
+        return "⚠️ Support bot nije podešen (TICKET_AI_URL)."
+    import aiohttp
+    u = interaction.user
+    payload = {
+        "token": TQ_TOKEN, "type": "sb_button", "id": bid, "text": text or "",
+        "user_id": str(u.id), "user_name": u.display_name,
+        "role_ids": [str(r.id) for r in getattr(u, "roles", [])],
+        "channel_id": str(interaction.channel.id), "channel_name": getattr(interaction.channel, "name", ""),
+        "message_id": str(message.id) if message else "",
+    }
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=50)) as s:
+            async with s.post(TQ_URL, json=payload, headers={"X-Bridge-Token": TQ_TOKEN}) as resp:
+                j = await resp.json(content_type=None)
+                return str((j or {}).get("reply") or "✅ Zabeleženo.")[:1900]
+    except Exception as e:
+        print(f"[SB] click {bid} fail: {type(e).__name__}: {e}", flush=True)
+        return "⚠️ Nije prošlo, probaj ponovo za minut."
+
+
+class StolenModal(Modal):
+    def __init__(self, kind, model, slike=None):
+        super().__init__(timeout=None, title=("Skinut TIP" if kind == "tip" else "Skinuta PRODAJA"))
+        self.kind = kind
+        self.model = model
+        self.slike = slike or []
+        self.amount = TextInput(label="Iznos ($)", required=True, max_length=20, placeholder="npr. 50")
+        self.culprit = TextInput(label="Ko je skinuo", required=True, max_length=60, placeholder="npr. y rema (y/yy/yyy nije obavezno)")
+        self.fan = TextInput(label="Fan's @", required=True, max_length=100, placeholder="klikni na ime fana u četu → kopiraj @")
+        self.reason = TextInput(label="Razlog reassigna", style=TextStyle.paragraph, required=True, max_length=800)
+        for x in (self.amount, self.culprit, self.fan, self.reason):
+            self.add_item(x)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        val, err = _validate_sale(self.amount.value)
+        if err:
+            return await interaction.response.send_message(err, ephemeral=True)
+        await interaction.response.send_message("✅ Prijava je poslata, supervizor i manager će je pregledati.", ephemeral=True)
+        u = interaction.user
+        await _tq_send({
+            "type": "stolen", "kind": self.kind, "model": self.model, "amount": val,
+            "culprit": self.culprit.value.strip(), "fan": self.fan.value.strip(), "reason": self.reason.value.strip(),
+            "screenshots": self.slike,
+            "user_id": str(u.id), "user_name": u.display_name,
+            "role_ids": [str(r.id) for r in getattr(u, "roles", [])],
+            "channel_id": str(interaction.channel.id), "channel_name": getattr(interaction.channel, "name", ""),
+        })
+
+
+async def handle_tq_editpost(request):
+    """POST /editpost {token, channel_id, message_id, text?, remove_buttons?=true} → izmena poruke bota (npr. skini dugmad)."""
+    data = await _tq_json(request)
+    if not _tq_in_ok(request, data):
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    try:
+        ch = bot.get_channel(int(data.get("channel_id"))) or await bot.fetch_channel(int(data.get("channel_id")))
+        msg = await ch.fetch_message(int(data.get("message_id")))
+        kw = {}
+        if data.get("text"):
+            kw["content"] = str(data["text"])[:1900]
+        if data.get("remove_buttons", True):
+            kw["view"] = None
+        await msg.edit(**kw)
+    except Exception as e:
+        return web.json_response({"ok": False, "error": f"{type(e).__name__}: {e}"}, status=500)
+    return web.json_response({"ok": True})
 
 
 async def handle_tq_dayoffs(request):
@@ -3912,6 +4067,20 @@ async def tipreassign_cmd(interaction: discord.Interaction, model: str):
         view=ReassignDateView(model, dates, kind="tip"),
         ephemeral=True,
     )
+
+
+@tree.command(name="stolen", description="Kolega ti je skinuo prodaju ili tip — prijavi (samo u svom tiketu)", guild=GUILD_OBJ)
+@app_commands.describe(vrsta="sale ili tip", model="kreatorka", slika="screenshot (nije obavezno)", slika2="još jedan screenshot (nije obavezno)")
+@app_commands.choices(vrsta=[app_commands.Choice(name="sale", value="sale"), app_commands.Choice(name="tip", value="tip")])
+@app_commands.autocomplete(model=model_autocomplete)
+async def stolen_cmd(interaction: discord.Interaction, vrsta: app_commands.Choice[str], model: str,
+                     slika: discord.Attachment = None, slika2: discord.Attachment = None):
+    if not _tq_is_ticket(interaction.channel):
+        return await interaction.response.send_message("❌ /stolen se kuca samo u tvom tiketu.", ephemeral=True)
+    slike = [a for a in (slika, slika2) if a]
+    if any(not (a.content_type or "").startswith("image/") for a in slike):
+        return await interaction.response.send_message("❌ Screenshot mora da bude slika (png/jpg).", ephemeral=True)
+    await interaction.response.send_modal(StolenModal(vrsta.value, model, [a.url for a in slike]))
 
 
 def build_reassign_dates():
@@ -6524,6 +6693,7 @@ async def start_bridge_server():
     app.router.add_post("/role_pings/ack", handle_role_pings_ack)
     app.router.add_post("/answer", handle_tq_answer)
     app.router.add_post("/post", handle_tq_post)
+    app.router.add_post("/editpost", handle_tq_editpost)
     app.router.add_get("/members", handle_tq_members)
     app.router.add_get("/channels", handle_tq_channels)
     app.router.add_get("/dayoffs", handle_tq_dayoffs)
@@ -9476,6 +9646,7 @@ CHELP_TEXT = (
     "`/shiftswap` — promena SVOJE smene za jedan dan, bez kolege (samo u tiketu, odobrava supervisor/manager)\n"
     "`/reassign` — samo za zaostale reassignove iz novembra (za nove datume više ne radi)\n"
     "`/tipreassign` — prijava reassign TIPA, isto kao /reassign (samo u reassign kanalima); fanov @ je uvek obavezan\n"
+    "`/stolen vrsta model [slika] [slika2]` — kolega ti je skinuo prodaju/tip: forma (iznos, ko je skinuo, fan's @, razlog) → ide supervizoru/manageru na pregled (samo u tvom tiketu)\n"
     "`/farm` — forma za farm unos\n"
     "`/crmtest` — link za CRM test\n"
     "`/test` — pokreće test (45 min, radi se odmah)\n"
@@ -9590,6 +9761,7 @@ async def _setup_hook():
     bot.add_view(ShiftPickView())
     bot.add_view(TeamPickView())
     bot.add_view(TicketAnswerFullView())
+    bot.add_dynamic_items(SBButton)  # /stolen: dugmad support bota (sb:<id>) rade i posle restarta
     # /qc editor: persistentna dugmad + draftovi iz baze + modal posle deploya
     try:
         _qcd_load_all()
