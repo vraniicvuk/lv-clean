@@ -2956,6 +2956,35 @@ async def handle_tq_dayoffs(request):
     return web.json_response({"ok": True, "date": iso, "entries": entries})
 
 
+OFFS_TOKEN = os.getenv("OFFS_TOKEN", "")
+
+
+async def handle_offs(request):
+    """GET /offs?from=YYYY-MM-DD&to=YYYY-MM-DD (header X-Offs-Token ili ?token=OFFS_TOKEN) → odobreni/potvrđeni off dani
+    u periodu. Read-only; koristi QC Studio (VA) da unapred skine chattera iz QC-a za dane kad je off."""
+    tok = request.headers.get("X-Offs-Token") or request.query.get("token")
+    if not (OFFS_TOKEN and tok == OFFS_TOKEN) and not _tq_in_ok(request):
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    today = _local_now().date()
+    d1 = parse_date_str(request.query.get("from", "")) or today
+    d2 = parse_date_str(request.query.get("to", "")) or d1
+    if (d2 - d1).days > 62:
+        return web.json_response({"ok": False, "error": "max 62 dana"}, status=400)
+    a, b = d1.isoformat(), d2.isoformat()
+    out = []
+    for e in off_days:
+        dt = e.get("date") or ""
+        if not (a <= dt <= b):
+            continue
+        st = "approved" if e.get("approved_by") else ("confirmed" if e.get("confirmed") else "pending")
+        if st == "pending":
+            continue
+        out.append({"date": dt, "name": e.get("username") or "", "discord_id": str(e.get("user_id") or ""),
+                    "shift": e.get("shift") or "", "status": st})
+    out.sort(key=lambda x: (x["date"], x["name"].lower()))
+    return web.json_response({"ok": True, "from": a, "to": b, "offs": out})
+
+
 async def handle_tq_channels(request):
     """GET /channels?token=... → [{id, name}] svih ticket-*/tiket-* kanala."""
     if not _tq_in_ok(request):
@@ -6715,6 +6744,7 @@ async def start_bridge_server():
     app.router.add_get("/members", handle_tq_members)
     app.router.add_get("/channels", handle_tq_channels)
     app.router.add_get("/dayoffs", handle_tq_dayoffs)
+    app.router.add_get("/offs", handle_offs)
     app.router.add_post("/roles", handle_roles)
     app.router.add_post("/qcmove", handle_qcmove)
     app.router.add_post("/qcleave", handle_qcleave)
