@@ -2985,6 +2985,45 @@ async def handle_offs(request):
     return web.json_response({"ok": True, "from": a, "to": b, "offs": out})
 
 
+async def handle_teams(request):
+    """GET /teams?days=14 (X-Offs-Token) → iz sačuvanih rasporeda (sve smene): u kom timu je koji chatter.
+    Tim chattera = tim u kom se najčešće pojavljuje u poslednjih N dana (kratki coveri/takeoveri ne pomeraju ga)."""
+    tok = request.headers.get("X-Offs-Token") or request.query.get("token")
+    if not (OFFS_TOKEN and tok == OFFS_TOKEN) and not _tq_in_ok(request):
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    try:
+        days = max(1, min(60, int(request.query.get("days", "14"))))
+    except ValueError:
+        days = 14
+    since = (_local_now().date() - timedelta(days=days)).isoformat()
+    conn = _sched_db()
+    rows = conn.execute("SELECT date, shift, blocks FROM sched_store WHERE date >= ? ORDER BY date", (since,)).fetchall()
+    conn.close()
+    seen = {}  # chatter(lower) -> {team: [count, last_date, shift]}
+    for date, shift, blocks in rows:
+        try:
+            bl = json.loads(blocks or "[]")
+        except Exception:
+            continue
+        for b in bl:
+            for t in b.get("targets") or []:
+                name = (t.get("chatter") or "").strip().lower()
+                if not name:
+                    continue
+                team = "Cover" if (t.get("kind") or "").upper().startswith("COVER") else f"Team {t.get('num')}"
+                c = seen.setdefault(name, {}).setdefault(team, [0, "", ""])
+                c[0] += 1
+                if date >= c[1]:
+                    c[1], c[2] = date, shift
+    chatters = []
+    for name, teams in seen.items():
+        best = max(teams.items(), key=lambda kv: (kv[1][0], kv[1][1]))
+        chatters.append({"name": name, "team": best[0], "count": best[1][0], "last": best[1][1], "shift": best[1][2],
+                         "teams": {k: v[0] for k, v in teams.items()}})
+    chatters.sort(key=lambda x: (x["team"], x["name"]))
+    return web.json_response({"ok": True, "since": since, "days": days, "schedules": len(rows), "chatters": chatters})
+
+
 async def handle_tq_channels(request):
     """GET /channels?token=... → [{id, name}] svih ticket-*/tiket-* kanala."""
     if not _tq_in_ok(request):
@@ -6745,6 +6784,7 @@ async def start_bridge_server():
     app.router.add_get("/channels", handle_tq_channels)
     app.router.add_get("/dayoffs", handle_tq_dayoffs)
     app.router.add_get("/offs", handle_offs)
+    app.router.add_get("/teams", handle_teams)
     app.router.add_post("/roles", handle_roles)
     app.router.add_post("/qcmove", handle_qcmove)
     app.router.add_post("/qcleave", handle_qcleave)
