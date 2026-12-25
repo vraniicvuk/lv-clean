@@ -2584,6 +2584,73 @@ def _tq_is_ticket(channel):
     return n.startswith("tiket") or n.startswith("ticket")
 
 
+# ===== Tagovi iz svih kanala → support bot (Bogi 2026-12-25) =====
+# Van tiketa: poruka koja taguje Fapa/Vuka (lično ili rolom), reply na njihovu poruku, ili poruka koju su oni napisali
+# (to zaustavlja merenje). Tiketi idu i dalje kao "message"; ovo je poseban event "channel_message".
+TAG_GUILD = 1264855599812968562
+TAG_USERS = {557995195702968320, 886983698321391667}  # Fap, Vuk
+TAG_ROLES = {
+    1474390409470935122,  # TRAINER (Fap)
+    1544354021601443921,  # QC FAP
+    1504564869569970196,  # SHIFT LEADER (Fap)
+    1410962105749995591,  # SUPERVIZOR (Vuk)
+    1496597042531926057,  # QC VITZA (Vuk)
+}
+
+
+def _tag_in_ticket(ch):
+    return _tq_is_ticket(ch) or _tq_is_ticket(getattr(ch, "parent", None))  # i threadovi u tiketu
+
+
+async def _tag_forward(message):
+    try:
+        if not TQ_URL or not message.guild or message.guild.id != TAG_GUILD or _tag_in_ticket(message.channel):
+            return
+        name = getattr(message.channel, "name", "") or ""
+        reply_to = None
+        if message.reference and message.reference.message_id:
+            ref = message.reference.resolved
+            if ref is None:
+                try:
+                    ref = await message.channel.fetch_message(message.reference.message_id)
+                except discord.HTTPException:
+                    ref = None
+            if isinstance(ref, discord.Message):
+                reply_to = ref.author.id
+        if not (message.author.id in TAG_USERS or reply_to in TAG_USERS
+                or TAG_USERS & set(message.raw_mentions) or TAG_ROLES & set(message.raw_role_mentions)):
+            return
+        import aiohttp
+        payload = {
+            "token": TQ_TOKEN, "type": "channel_message", "text": message.content,
+            "channel_id": str(message.channel.id), "channel_name": name, "message_id": str(message.id),
+            "author_id": str(message.author.id), "author_name": message.author.display_name,
+            "author_is_bot": message.author.bot,
+            "role_ids": [str(r.id) for r in getattr(message.author, "roles", [])],
+            "reply_to_author_id": str(reply_to) if reply_to else None,
+        }
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as s:
+            async with s.post(TQ_URL, json=payload, headers={"X-Bridge-Token": TQ_TOKEN}) as resp:
+                if resp.status != 200:
+                    print(f"[TAG] #{name}: status {resp.status}", flush=True)
+    except Exception as e:
+        print(f"[TAG] fail: {type(e).__name__}: {e}", flush=True)
+
+
+async def _tag_visibility_check():
+    """Na startu: koje kanale bot NE vidi (View Channel / Read Message History) — oni nisu pokriveni."""
+    await bot.wait_until_ready()
+    g = bot.get_guild(TAG_GUILD)
+    if not g:
+        print("[TAG] guild nije dostupan", flush=True)
+        return
+    me = g.me
+    chans = [c for c in g.channels if isinstance(c, (discord.TextChannel, discord.ForumChannel, discord.VoiceChannel))]
+    blind = [c for c in chans if not (c.permissions_for(me).view_channel and c.permissions_for(me).read_message_history)]
+    print(f"[TAG] vidim {len(chans) - len(blind)}/{len(chans)} kanala"
+          + (f"; NE vidim: {', '.join('#' + c.name for c in blind[:40])}" if blind else ""), flush=True)
+
+
 async def _tq_send(payload):
     typ = payload.get("type")
     if not TQ_URL:
@@ -9857,6 +9924,8 @@ async def _setup_hook():
         print("[QC] draft load fail:", e, flush=True)
     bot.add_view(QCEditorView())
     bot.add_listener(_qc_modal_listener, "on_interaction")
+    bot.add_listener(_tag_forward, "on_message")  # tagovi Fap/Vuk iz svih kanala van tiketa → support bot
+    asyncio.get_running_loop().create_task(_tag_visibility_check())
 
 bot.setup_hook = _setup_hook
 bot.run(TOKEN)
