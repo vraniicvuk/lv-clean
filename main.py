@@ -6846,7 +6846,9 @@ async def handle_qc_report(request):
         data = await request.json()
     except Exception:
         return web.json_response({"ok": False, "error": "invalid json"}, status=400)
-    if not BRIDGE_TOKEN or data.get("token") != BRIDGE_TOKEN:
+    _tok = data.get("token")
+    _qrt = os.getenv("QC_REPORT_TOKEN", "")
+    if not _tok or _tok not in [t for t in (BRIDGE_TOKEN, _qrt) if t]:
         return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
     guild = bot.get_guild(int(GUILD_ID)) if GUILD_ID else (bot.guilds[0] if bot.guilds else None)
     if not guild:
