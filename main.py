@@ -6825,12 +6825,66 @@ async def handle_bridge_as(request):
     return web.json_response(result)
 
 
+
+# ===== QC REPORT → #qc-<chatter> (Vuk 26.12: posle ture ide automatski u kanal chattera + tag) =====
+def _qc_find_channel(guild, name):
+    key = re.sub(r"[^a-z0-9]+", "-", str(name or "").lower()).strip("-")
+    if not key:
+        return None
+    for c in guild.text_channels:
+        if c.name == "qc-" + key:
+            return c
+    return None
+
+
+async def handle_qc_report(request):
+    """POST /qc_report {token, chatter, text, images:[{name, b64}], color?, dry?}
+    → embed(description=text) + slike u #qc-<chatter>, pa posebna poruka sa tagom chattera
+    (chatter = član sa ličnim overwrite-om na kanalu)."""
+    import base64
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid json"}, status=400)
+    if not BRIDGE_TOKEN or data.get("token") != BRIDGE_TOKEN:
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    guild = bot.get_guild(int(GUILD_ID)) if GUILD_ID else (bot.guilds[0] if bot.guilds else None)
+    if not guild:
+        return web.json_response({"ok": False, "error": "guild nije spreman"}, status=503)
+    ch = _qc_find_channel(guild, data.get("chatter"))
+    if not ch:
+        return web.json_response({"ok": False, "error": f"nema kanala qc-{data.get('chatter')}"}, status=404)
+    members = [t for t in ch.overwrites if isinstance(t, discord.Member) and not t.bot]
+    text = str(data.get("text") or "")[:4096]
+    if not text:
+        return web.json_response({"ok": False, "error": "prazan text"}, status=400)
+    imgs = (data.get("images") or [])[:10]
+    if data.get("dry"):
+        return web.json_response({"ok": True, "dry": True, "channel": ch.name,
+                                  "tag": [m.display_name for m in members], "images": len(imgs), "len": len(text)})
+    try:
+        files = [discord.File(io.BytesIO(base64.b64decode(i["b64"])), filename=str(i.get("name") or f"s{n+1}.png"))
+                 for n, i in enumerate(imgs)]
+        emb = discord.Embed(description=text, color=int(data.get("color") or 0x9B59B6))
+        m1 = await ch.send(embed=emb, files=files, allowed_mentions=discord.AllowedMentions.none())
+        m2 = None
+        if members:
+            m2 = await ch.send(" ".join(m.mention for m in members),
+                               allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+    except Exception as e:
+        return web.json_response({"ok": False, "error": f"{type(e).__name__}: {e}"}, status=500)
+    print(f"[QC-REPORT] #{ch.name} slike={len(imgs)} tag={len(members)}", flush=True)
+    return web.json_response({"ok": True, "channel": ch.name, "message_id": str(m1.id),
+                              "tag_message_id": str(m2.id) if m2 else None,
+                              "tagged": [m.display_name for m in members]})
+
+
 async def start_bridge_server():
     global _bridge_started
     if _bridge_started:
         return
     _bridge_started = True
-    app = web.Application()
+    app = web.Application(client_max_size=25 * 1024 * 1024)
     app.router.add_get("/", handle_health)
     app.router.add_post("/as", _bc_wrap(handle_bridge_as))
     app.router.add_post("/announcement", _bc_wrap(handle_bridge_announcement))
@@ -6855,6 +6909,7 @@ async def start_bridge_server():
     app.router.add_post("/roles", handle_roles)
     app.router.add_post("/qcmove", handle_qcmove)
     app.router.add_post("/qcleave", handle_qcleave)
+    app.router.add_post("/qc_report", handle_qc_report)
     app.router.add_post("/setnick", handle_setnick)
     app.router.add_post("/qcteam", handle_qcteam)
     app.router.add_get("/reassigns_xlsx", handle_reassigns_xlsx)
