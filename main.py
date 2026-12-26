@@ -9791,6 +9791,7 @@ CHELP_TEXT = (
     "👩 **MODELI** (Telegram)\n"
     "`!info <model>` — info o modelu iz Notiona (notes, calls, customs, traffic, MM, jezik)\n"
     "`!custom` — kompletna pravila i format za custom request\n"
+    "`!form` — samo forme za custom (upit + request); `!form inquiry` ili `!form request` za jednu\n"
     "`!issue` — prazna forma za AI chatbot issue (kopiraj, popuni, pošalji)\n\n"
     "💬 **DISCORD KOMANDE**\n"
     "`/off` — rezerviši slobodan dan (izaberi datum iz menija)\n"
