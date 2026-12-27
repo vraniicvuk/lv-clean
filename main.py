@@ -3473,7 +3473,10 @@ def parse_schedule(text):
             # "... / TEAM 6 (nemac) od 22h" → drugi ulazi u tačno vreme (između može biti rupa bez chattera)
             entry_at = None
             if len(_ms) >= 2:
-                _em = re.search(r"\bod\s*(\d{1,2})(?:[:.](\d{2}))?\s*h?", ln[_ms[1].end():], re.IGNORECASE)
+                _tail = ln[_ms[1].end():]
+                # "od 22h" / "od 21:30" / "22h" / "22:00" posle drugog chattera = tačno vreme ulaska (ne trajanje)
+                _em = (re.search(r"\bod\s*(\d{1,2})(?:[:.](\d{2}))?\s*h?", _tail, re.IGNORECASE)
+                       or re.search(r"(?<![\d:.])(\d{1,2})(?:[:.](\d{2})\s*h?|\s*h)\b", _tail, re.IGNORECASE))
                 if _em and int(_em.group(1)) < 24:
                     entry_at = (int(_em.group(1)), int(_em.group(2) or 0))
             for raw_label, raw_name in token_re.findall(ln):
