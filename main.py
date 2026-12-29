@@ -8522,6 +8522,20 @@ async def reqcover_date_autocomplete(interaction: discord.Interaction, current: 
     return out
 
 
+def _cover_day_offs_line(iso, shift):
+    """Ko je off tog dana: prvo ista smena, pa ostale (✅ potvrđen, 🛡 odobren, ⏳ čeka)."""
+    def mark(e):
+        return "🛡" if e.get("approved_by") else ("✅" if e.get("confirmed") else "⏳")
+    same, other = [], []
+    for e in sorted((x for x in off_days if x.get("date") == iso), key=lambda x: str(x.get("username") or "").lower()):
+        nm = f"{e.get('username') or '?'} {mark(e)}"
+        (same if (e.get("shift") or "") == shift else other).append(nm if (e.get("shift") or "") == shift else f"{nm} ({e.get('shift') or '?'})")
+    out = f"\n**Off taj dan ({shift}):** " + (", ".join(same) if same else "niko")
+    if other:
+        out += f"\n**Off taj dan (ostale smene):** " + ", ".join(other)
+    return out
+
+
 @tree.command(name="reqcover", description="Zahtev za cover do 4h (kasniji ulazak / raniji izlazak) — samo u tiketu", guild=GUILD_OBJ)
 @app_commands.describe(
     datum="Izaberi: danas, sutra ili prekosutra",
@@ -8575,6 +8589,10 @@ async def reqcover(interaction: discord.Interaction, datum: str, tip: str, traja
     )
     if (razlog or "").strip():
         text += f"\n**Razlog:** {razlog.strip()[:300]}"
+    try:
+        text += _cover_day_offs_line(d.isoformat(), shift)
+    except Exception as e:
+        print("[COVER] off line fail:", e, flush=True)
     try:
         if _cover_sched_missing({"date": d.isoformat(), "shift": shift, "cover_type": tip}):
             await asyncio.to_thread(_cpend_add, req_id)
