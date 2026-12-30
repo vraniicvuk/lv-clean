@@ -7484,6 +7484,10 @@ def _req_db_init():
         )
         """
     )
+    try:
+        conn.execute("ALTER TABLE lv_requests ADD COLUMN bumped INTEGER DEFAULT 0")
+    except Exception:
+        pass
     conn.commit()
     conn.close()
 
@@ -8194,7 +8198,7 @@ class ReqDecisionView(discord.ui.View):
             return None
         if req["status"] != "pending":
             # self-heal: status je upisan, ali poruka nije ažurirana (npr. istekao Discord interaction) → sredi poruku
-            lbl = "✅ **Odobreno**" if req["status"] == "approved" else "❌ **Odbijeno**"
+            lbl = {"approved": "✅ **Odobreno**", "revoked": "🚫 **Opozvano**"}.get(req["status"], "❌ **Odbijeno**")
             who = f"<@{req['decided_by']}>" if req.get("decided_by") else ""
             try:
                 await interaction.response.edit_message(
@@ -8328,7 +8332,7 @@ class ReqDecisionView(discord.ui.View):
             asyncio.create_task(_cover_after_approve(interaction.guild, req))
         await interaction.message.edit(
             content=interaction.message.content + f"\n\n✅ **Odobreno** — {interaction.user.mention}",
-            view=None,
+            view=ReqRevokeView(),
         )
         try:
             await interaction.channel.send(
@@ -8387,6 +8391,117 @@ class ReqDecisionView(discord.ui.View):
                                   allowed_mentions=discord.AllowedMentions.none())
                 except Exception:
                     pass
+
+
+async def _cover_asks_delete(guild, req_id):
+    """Briše SVE poslate cover upite u tiketima kolega za ovaj zahtev i zatvara rundu/red čekanja. Vraća broj obrisanih."""
+    conn = _sched_db()
+    rows = conn.execute("SELECT * FROM cover_ask WHERE req_id=?", (req_id,)).fetchall()
+    rnd = conn.execute("SELECT * FROM cover_round WHERE req_id=?", (req_id,)).fetchone()
+    conn.execute("UPDATE cover_ask SET status='revoked' WHERE req_id=?", (req_id,))
+    conn.execute("UPDATE cover_round SET status='revoked' WHERE req_id=?", (req_id,))
+    conn.commit()
+    conn.close()
+    n = 0
+    for r in rows:
+        try:
+            ch = bot.get_channel(int(r["channel_id"])) or await bot.fetch_channel(int(r["channel_id"]))
+            await ch.get_partial_message(int(r["msg_id"])).delete()
+            n += 1
+        except Exception:
+            pass
+    # ko je već preuzeo cover → javi mu u tiketu da je otkazano
+    if rnd and rnd["winner"]:
+        win = next((r for r in rows if r["user_id"] == rnd["winner"]), None)
+        if win:
+            try:
+                ch = bot.get_channel(int(win["channel_id"])) or await bot.fetch_channel(int(win["channel_id"]))
+                await ch.send(f"ℹ️ <@{rnd['winner']}> cover koji si preuzeo/la je **otkazan** (zahtev je opozvan) — ne moraš da ga radiš.",
+                              allowed_mentions=discord.AllowedMentions(users=True))
+            except Exception:
+                pass
+    try:
+        await _cpend_close_notice(guild, req_id, "🚫 Zahtev opozvan — upit se ne šalje.")
+        await asyncio.to_thread(_cpend_del, req_id)
+    except Exception:
+        pass
+    return n
+
+
+class ReqRevokeView(discord.ui.View):
+    """Posle odobrenja: 🚫 Opozovi — vraća odluku, briše poslate cover upite kolegama (i off iz kalendara)."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Opozovi", emoji="🚫", style=discord.ButtonStyle.secondary, custom_id="lvreq_revoke")
+    async def revoke(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not (any(r.id == REQ_MANAGER_ROLE_ID for r in getattr(interaction.user, "roles", [])) or _is_super(interaction.user)):
+            return await interaction.response.send_message("❌ Samo manager rola.", ephemeral=True)
+        req = await asyncio.to_thread(_req_get_by_msg, interaction.message.id)
+        if not req or req.get("status") != "approved":
+            return await interaction.response.send_message("❌ Zahtev nije odobren (ili je već opozvan).", ephemeral=True)
+        await interaction.response.defer()
+        await asyncio.to_thread(_req_set, req["id"], status="revoked", decided_by=interaction.user.id)
+        extra = ""
+        if req.get("kind") == "cover":
+            n = await _cover_asks_delete(interaction.guild, req["id"])
+            extra = f" · obrisano upita kolegama: {n}" if n else ""
+        elif req.get("kind") in ("off", "multioff"):
+            before = len(off_days)
+            off_days[:] = [e for e in off_days if e.get("group_id") != f"req-{req['id']}"]
+            if len(off_days) != before:
+                await asyncio.to_thread(save_off_days)
+                extra = f" · skinuto off dana: {before - len(off_days)}"
+        try:
+            await interaction.message.edit(
+                content=interaction.message.content + f"\n🚫 **Opozvano** — {interaction.user.mention}{extra}", view=None)
+        except Exception as e:
+            print("[REQ] revoke edit fail:", e, flush=True)
+        try:
+            await interaction.channel.send(f"🚫 <@{req['user_id']}> odobrenje tvog zahteva je **opozvano**.",
+                                           allowed_mentions=discord.AllowedMentions(users=True, roles=False, everyone=False))
+        except Exception:
+            pass
+        ov = _ov_channel()
+        if ov:
+            try:
+                await ov.send(f"🚫 Opozvan zahtev #{req['id']} ({req['kind']}, {req['date']}) — <@{req['user_id']}> · {interaction.user.mention}{extra}",
+                              allowed_mentions=discord.AllowedMentions.none())
+            except Exception:
+                pass
+        print(f"[REQ] revoke #{req['id']} {req['kind']} by {interaction.user.id}{extra}", flush=True)
+
+
+REQ_BUMP_AFTER_MIN = 60
+
+
+@tasks.loop(minutes=5)
+async def req_bump_loop():
+    """Zahtev (reqcover/reqoff/…) na kom je tagovan manager, a posle 1h niko nije odgovorio → jedan bump."""
+    try:
+        now = _local_now()
+        lo = (now - timedelta(hours=24)).isoformat()
+        hi = (now - timedelta(minutes=REQ_BUMP_AFTER_MIN)).isoformat()
+        conn = _db()
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM lv_requests WHERE status='pending' AND COALESCE(bumped,0)=0 AND msg_id IS NOT NULL "
+            "AND created_at>=? AND created_at<=?", (lo, hi)).fetchall()]
+        conn.close()
+        for r in rows:
+            await asyncio.to_thread(_req_set, r["id"], bumped=1)
+            try:
+                ch = bot.get_channel(int(r["channel_id"])) or await bot.fetch_channel(int(r["channel_id"]))
+                await ch.send(
+                    f"⏰ <@&{REQ_MANAGER_ROLE_ID}> — zahtev čeka odgovor već 1h, odobri ili odbij ☝️",
+                    reference=discord.MessageReference(message_id=int(r["msg_id"]), channel_id=int(r["channel_id"]), fail_if_not_exists=False),
+                    allowed_mentions=discord.AllowedMentions(users=False, roles=True, everyone=False, replied_user=False),
+                )
+                print(f"[REQ] bump #{r['id']} ({r['kind']})", flush=True)
+            except Exception as e:
+                print(f"[REQ] bump #{r['id']} fail: {type(e).__name__}: {e}", flush=True)
+    except Exception as e:
+        print("[REQ] bump loop fail:", e, flush=True)
 
 
 class CoverReqDecisionView(ReqDecisionView):
@@ -9945,6 +10060,8 @@ async def on_ready():
             vuk_away_loop.start()
         if not cover_ask_loop.is_running():
             cover_ask_loop.start()
+        if not req_bump_loop.is_running():
+            req_bump_loop.start()
         if not qc_compliance_loop.is_running():
             qc_compliance_loop.start()
             print("✅ Test timer task pokrenut")
@@ -9994,6 +10111,7 @@ async def _setup_hook():
     bot.add_view(ShiftPickView())
     bot.add_view(TeamPickView())
     bot.add_view(TicketAnswerFullView())
+    bot.add_view(ReqRevokeView())   # 🚫 Opozovi na odobrenim zahtevima
     bot.add_dynamic_items(SBButton)  # /stolen: dugmad support bota (sb:<id>) rade i posle restarta
     # /qc editor: persistentna dugmad + draftovi iz baze + modal posle deploya
     try:
