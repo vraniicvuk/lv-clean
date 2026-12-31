@@ -3018,7 +3018,8 @@ async def handle_tq_dayoffs(request):
         entries.append({
             "discord_id": str(x.get("user_id") or ""), "name": x.get("username") or "", "shift": x.get("shift") or "",
             "type": "req_extend" if x["kind"] == "extend" else "req_early",
-            "minutes": int(x.get("minutes") or 0), "with": _with, "date": x.get("date") or iso, "needs_cover": False,
+            "minutes": int(x.get("minutes") or 0), "with": _with, "date": x.get("date") or iso,
+            "status": x.get("status") or "approved", "needs_cover": False,
         })
     for s in await asyncio.to_thread(approved_shiftchanges, iso):
         try:
