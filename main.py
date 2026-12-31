@@ -8829,7 +8829,7 @@ async def reqcover(interaction: discord.Interaction, datum: str, tip: str, traja
     await interaction.followup.send("✅ Zahtev za cover poslat — čeka odobrenje menadžera.", ephemeral=True)
 
 
-@tree.command(name="extend", description="Zahtev za produženje smene (ostaješ duže) — samo u tiketu", guild=GUILD_OBJ)
+@tree.command(name="reqextend", description="Zahtev za produženje smene (ostaješ duže) — samo u tiketu", guild=GUILD_OBJ)
 @app_commands.describe(datum="Danas, sutra ili prekosutra", trajanje="Koliko minuta duže (npr. 60)",
                        za="Čiji cover pokrivaš (opciono) — njegov /reqcover se tada rešava", razlog="Kratko (opciono)")
 @app_commands.autocomplete(datum=reqcover_date_autocomplete)
@@ -8837,7 +8837,7 @@ async def extend_cmd(interaction: discord.Interaction, datum: str, trajanje: int
     await _ext_request(interaction, "extend", datum, trajanje, za, razlog)
 
 
-@tree.command(name="early", description="Zahtev za raniji početak smene — samo u tiketu", guild=GUILD_OBJ)
+@tree.command(name="reqearly", description="Zahtev za raniji početak smene — samo u tiketu", guild=GUILD_OBJ)
 @app_commands.describe(datum="Danas, sutra ili prekosutra", trajanje="Koliko minuta ranije (npr. 60)",
                        za="Čiji cover pokrivaš (opciono) — njegov /reqcover se tada rešava", razlog="Kratko (opciono)")
 @app_commands.autocomplete(datum=reqcover_date_autocomplete)
@@ -10121,8 +10121,8 @@ CHELP_TEXT = (
     "`/shiftchange` — zamena smene sa kolegom za jedan dan (samo u tiketu, menadžer odobrava)\n"
     "`/shiftswap` — promena SVOJE smene za jedan dan, bez kolege (samo u tiketu, odobrava supervisor/manager)\n"
     "`/tipreassign` — prijava reassign TIPA (samo u reassign kanalima); fanov @ je uvek obavezan\n"
-    "`/extend datum trajanje [za] [razlog]` — zahtev da ostaneš duže u smeni (min); `za` = čiji cover pokrivaš (samo u tiketu)\n"
-    "`/early datum trajanje [za] [razlog]` — zahtev da počneš smenu ranije (min); bot ti tada proverava clock-in na novo vreme (samo u tiketu)\n"
+    "`/reqextend datum trajanje [za] [razlog]` — zahtev da ostaneš duže u smeni (min); `za` = čiji cover pokrivaš (samo u tiketu)\n"
+    "`/reqearly datum trajanje [za] [razlog]` — zahtev da počneš smenu ranije (min); bot ti tada proverava clock-in na novo vreme (samo u tiketu)\n"
     "`/stolen vrsta model [slika] [slika2]` — kolega ti je skinuo prodaju/tip: forma (iznos, ko je skinuo, fan's @, razlog) → ide supervizoru/manageru na pregled (samo u tvom tiketu)\n"
     "`/farm` — forma za farm unos\n"
     "`/crmtest` — link za CRM test\n"
