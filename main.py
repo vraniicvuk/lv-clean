@@ -7493,10 +7493,11 @@ def _req_db_init():
         )
         """
     )
-    try:
-        conn.execute("ALTER TABLE lv_requests ADD COLUMN bumped INTEGER DEFAULT 0")
-    except Exception:
-        pass
+    for _col in ("bumped INTEGER DEFAULT 0", "partner_id INTEGER"):
+        try:
+            conn.execute(f"ALTER TABLE lv_requests ADD COLUMN {_col}")
+        except Exception:
+            pass
     conn.commit()
     conn.close()
 
@@ -7929,6 +7930,9 @@ async def _cover_ask_expand(req_id):
 
 async def cover_ask_start(guild, req):
     """Pozvati posle odobrenja /reqcover."""
+    if req.get("partner_id"):
+        print(f"[COVER-ASK] req {req.get('id')}: dogovoren kolega — upit se ne šalje", flush=True)
+        return
     try:
         iso, shift, uid = req["date"], (req.get("shift") or "").lower(), int(req["user_id"])
         shift = {"grave": "graveyard", "after": "afternoon"}.get(shift, shift)
@@ -8178,7 +8182,7 @@ async def cover_pending_run(guild=None):
         for rid in await asyncio.to_thread(_cpend_list):
             req = await asyncio.to_thread(_req_get_by_id, rid)
             if (not req or req.get("kind") != "cover" or req.get("status") not in ("pending", "approved")
-                    or (req.get("date") or "") < today or rid in _COVER_NO_ASK or _cover_round_exists(rid)):
+                    or (req.get("date") or "") < today or rid in _COVER_NO_ASK or req.get("partner_id") or _cover_round_exists(rid)):
                 await asyncio.to_thread(_cpend_del, rid)
                 continue
             if _cover_sched_missing(req):
@@ -8361,6 +8365,25 @@ class ReqDecisionView(discord.ui.View):
             asyncio.create_task(_off_after_approve(req))
         if req.get("kind") in ("extend", "early") and req.get("cover_type"):
             asyncio.create_task(_ext_covers_request(interaction.guild, req))
+        if req.get("kind") == "cover" and req.get("partner_id"):
+            try:
+                pm = interaction.guild.get_member(int(req["partner_id"]))
+                psh = get_user_shift(pm) if pm else None
+                psh = psh if psh not in (None, "multiple") else ""
+                pkind = "extend" if req.get("cover_type") == "late" else "early"
+                await asyncio.to_thread(
+                    _req_insert, kind=pkind, user_id=int(req["partner_id"]),
+                    username=(pm.display_name if pm else str(req["partner_id"])), shift=psh if isinstance(psh, str) else "",
+                    date=req["date"], cover_type=str(req["user_id"]), minutes=int(req.get("minutes") or 0),
+                    reason=f"dogovor — cover #{req['id']}", status="approved", channel_id=req.get("channel_id"),
+                    created_at=_local_now().isoformat(), decided_by=interaction.user.id,
+                )
+                await interaction.channel.send(
+                    f"🤝 <@{req['partner_id']}> {'ostaje duže' if pkind == 'extend' else 'ulazi ranije'} {req.get('minutes')} min "
+                    f"({req['date']}) umesto <@{req['user_id']}> — upisano.",
+                    allowed_mentions=discord.AllowedMentions(users=True))
+            except Exception as e:
+                print("[COVER] partner ext fail:", e, flush=True)
         if req.get("kind") == "cover":
             async def _cover_after_approve(g, rq):
                 sh = (rq.get("shift") or "").lower()
@@ -8768,6 +8791,7 @@ def _cover_day_offs_line(iso, shift):
     tip="Kasniji ulazak ili raniji izlazak",
     trajanje="Koliko (max 4h)",
     razlog="Kratko objašnjenje (opciono)",
+    dogovoren="Kolega koji je pristao da uđe ranije / ostane duže umesto tebe (opciono) — upit se tada ne šalje ostalima",
 )
 @app_commands.choices(
     tip=[
@@ -8786,7 +8810,8 @@ def _cover_day_offs_line(iso, shift):
     ],
 )
 @app_commands.autocomplete(datum=reqcover_date_autocomplete)
-async def reqcover(interaction: discord.Interaction, datum: str, tip: str, trajanje: int, razlog: str = ""):
+async def reqcover(interaction: discord.Interaction, datum: str, tip: str, trajanje: int, razlog: str = "",
+                   dogovoren: discord.Member = None):
     if not _in_ticket(interaction):
         return await _deny_outside_ticket(interaction)
     shift = await _require_shift(interaction)
@@ -8806,6 +8831,11 @@ async def reqcover(interaction: discord.Interaction, datum: str, tip: str, traja
         date=d.isoformat(), cover_type=tip, minutes=trajanje, reason=(razlog or "").strip()[:300],
         status="pending", channel_id=interaction.channel.id, created_at=_local_now().isoformat(),
     )
+    if dogovoren and dogovoren.id == interaction.user.id:
+        dogovoren = None
+    if dogovoren:
+        await asyncio.to_thread(_req_set, req_id, partner_id=dogovoren.id)
+        _COVER_NO_ASK.add(req_id)
     text = (
         f"📨 **ZAHTEV ZA COVER**\n"
         f"**Chatter:** {interaction.user.mention} ({interaction.user.display_name})\n"
@@ -8815,12 +8845,15 @@ async def reqcover(interaction: discord.Interaction, datum: str, tip: str, traja
     )
     if (razlog or "").strip():
         text += f"\n**Razlog:** {razlog.strip()[:300]}"
+    if dogovoren:
+        _what = "ostaje duže" if tip == "late" else "ulazi ranije"
+        text += f"\n🤝 **Dogovoreno sa:** {dogovoren.mention} — {_what} {trajanje} min *(upit se ne šalje ostalima)*"
     try:
         text += _cover_day_offs_line(d.isoformat(), shift)
     except Exception as e:
         print("[COVER] off line fail:", e, flush=True)
     try:
-        if _cover_sched_missing({"date": d.isoformat(), "shift": shift, "cover_type": tip}):
+        if not dogovoren and _cover_sched_missing({"date": d.isoformat(), "shift": shift, "cover_type": tip}):
             await asyncio.to_thread(_cpend_add, req_id)
             text += "\n⏳ *Raspored za taj dan još nije učitan — upit za cover ide automatski čim stigne raspored.*"
     except Exception as e:
@@ -10116,7 +10149,7 @@ CHELP_TEXT = (
     "💬 **DISCORD KOMANDE**\n"
     "`/off` — rezerviši slobodan dan (izaberi datum iz menija)\n"
     "`/reqoff` — upit za day off i kad je dan zauzet (samo u tiketu, menadžer odobrava)\n"
-    "`/reqcover` — upit za cover do 4h za kašnjenje ili raniji odlazak (samo u tiketu, menadžer odobrava)\n"
+    "`/reqcover` — upit za cover do 4h za kašnjenje ili raniji odlazak (samo u tiketu, menadžer odobrava); `dogovoren` = kolega koji je već pristao da uđe ranije / ostane duže → upit se ne šalje ostalima\n"
     "`/multioff` — više uzastopnih off dana; ako je neki zauzet, šalješ zahtev menadžeru\n"
     "`/shiftchange` — zamena smene sa kolegom za jedan dan (samo u tiketu, menadžer odobrava)\n"
     "`/shiftswap` — promena SVOJE smene za jedan dan, bez kolege (samo u tiketu, odobrava supervisor/manager)\n"
