@@ -3007,10 +3007,18 @@ async def handle_tq_dayoffs(request):
             "needs_cover": True,
         })
     for x in await asyncio.to_thread(approved_exts, iso, iso):
+        _with = ""
+        if x.get("cover_type"):
+            try:
+                _g = bot.get_guild(TAG_GUILD)
+                _m = _g.get_member(int(x["cover_type"])) if _g else None
+                _with = _m.display_name if _m else str(x["cover_type"])
+            except Exception:
+                _with = str(x.get("cover_type") or "")
         entries.append({
             "discord_id": str(x.get("user_id") or ""), "name": x.get("username") or "", "shift": x.get("shift") or "",
-            "type": x["kind"],  # extend = produžava smenu, early = počinje ranije
-            "minutes": x.get("minutes"), "needs_cover": False,
+            "type": "req_extend" if x["kind"] == "extend" else "req_early",
+            "minutes": int(x.get("minutes") or 0), "with": _with, "date": x.get("date") or iso, "needs_cover": False,
         })
     for s in await asyncio.to_thread(approved_shiftchanges, iso):
         try:
