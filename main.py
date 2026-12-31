@@ -3006,6 +3006,12 @@ async def handle_tq_dayoffs(request):
             "minutes": c.get("minutes"),
             "needs_cover": True,
         })
+    for x in await asyncio.to_thread(approved_exts, iso, iso):
+        entries.append({
+            "discord_id": str(x.get("user_id") or ""), "name": x.get("username") or "", "shift": x.get("shift") or "",
+            "type": x["kind"],  # extend = produžava smenu, early = počinje ranije
+            "minutes": x.get("minutes"), "needs_cover": False,
+        })
     for s in await asyncio.to_thread(approved_shiftchanges, iso):
         try:
             sc = json.loads(s.get("reason") or "{}")
@@ -5790,7 +5796,7 @@ async def loff(interaction: discord.Interaction, ceter: discord.Member = None):
     await interaction.response.defer(ephemeral=True)
     if ceter is not None:
         return await interaction.followup.send(embed=_loff_one(ceter), ephemeral=True)
-    covers = await asyncio.to_thread(approved_covers)
+    covers = await asyncio.to_thread(approved_covers) + await asyncio.to_thread(approved_exts)
     if not off_days and not covers:
         return await interaction.followup.send("Nema nijednog off dana.", ephemeral=True)
 
@@ -5813,7 +5819,7 @@ async def loff(interaction: discord.Interaction, ceter: discord.Member = None):
         names = []
         for e in sorted(by_date[date_iso], key=lambda x: str(x.get("username", ""))):
             if e.get("_cover"):
-                names.append(cover_line(e["_cover"]))
+                names.append(ext_line(e["_cover"]) if e["_cover"].get("kind") in EXT_KINDS else cover_line(e["_cover"]))
                 continue
             mark = "✅" if e.get("confirmed") else "⏳"
             if e.get("approved_by"):
@@ -5854,7 +5860,8 @@ async def checkoff(interaction: discord.Interaction):
         title = f"📅 {d.strftime('%d.%m.%Y')} ({SR_WEEKDAYS[d.weekday()]})"
         covers = await asyncio.to_thread(approved_covers, iso, iso)
         swaps = await asyncio.to_thread(approved_shiftchanges, iso)
-        if not entries and not covers and not swaps:
+        exts = await asyncio.to_thread(approved_exts, iso, iso)
+        if not entries and not covers and not swaps and not exts:
             return await i.response.send_message(f"{title}\nNiko nije off tog dana. ✅", ephemeral=True)
         lines = []
         for e in entries:
@@ -5864,6 +5871,7 @@ async def checkoff(interaction: discord.Interaction):
             extra = " ⚠️ treba cover" if e.get("needs_cover") else ""
             lines.append(f"{mark} <@{e.get('user_id')}> — {e.get('username') or ''} ({e.get('shift')}){extra}")
         lines += [cover_line(r, with_tag=True) for r in covers]
+        lines += [ext_line(r, with_tag=True) for r in exts]
         for r in swaps:
             try:
                 sc = json.loads(r.get("reason") or "{}")
@@ -6910,6 +6918,7 @@ async def start_bridge_server():
     app.router.add_get("/channels", handle_tq_channels)
     app.router.add_get("/dayoffs", handle_tq_dayoffs)
     app.router.add_get("/offs", handle_offs)
+    app.router.add_get("/earlies", handle_earlies)
     app.router.add_get("/teams", handle_teams)
     app.router.add_post("/roles", handle_roles)
     app.router.add_post("/qcmove", handle_qcmove)
@@ -7601,6 +7610,30 @@ async def _notify_partner_ticket(guild, partner_id, text):
     except Exception as e:
         print("[SHIFTCHANGE] partner ticket fail:", e, flush=True)
         return False
+
+
+EXT_KINDS = {"extend": "produžava smenu", "early": "počinje ranije"}
+
+
+def approved_exts(date_from=None, date_to=None):
+    """Odobreni /extend i /early zahtevi."""
+    conn = _db()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM lv_requests WHERE kind IN ('extend','early') AND status='approved' ORDER BY date").fetchall()]
+    conn.close()
+    return [r for r in rows if not (date_from and r["date"] < date_from) and not (date_to and r["date"] > date_to)]
+
+
+def _min_txt(m):
+    m = int(m or 0)
+    h, mm = divmod(m, 60)
+    return (f"{h}h" if h else "") + (f" {mm}min" if mm else "") if m >= 60 else f"{m} min"
+
+
+def ext_line(r, with_tag=False):
+    who = f"<@{r['user_id']}>" if with_tag else (r.get("username") or str(r["user_id"]))
+    ic = "⏩" if r.get("kind") == "extend" else "⏪"
+    return f"{ic} {who} ({r.get('shift')}) — {EXT_KINDS.get(r.get('kind'), r.get('kind'))} {_min_txt(r.get('minutes')).strip()}"
 
 
 def cover_line(r, with_tag=False):
@@ -8297,6 +8330,13 @@ class ReqDecisionView(discord.ui.View):
                 await asyncio.to_thread(save_off_days)
             title = "OFF DAY (zahtev odobren)"
             detail = f"**Datum:** {when}\n**Smena:** {req['shift']}\n⚠️ Treba cover"
+        elif req["kind"] in ("extend", "early"):
+            title = ("PRODUŽENJE SMENE" if req["kind"] == "extend" else "RANIJI POČETAK") + " (zahtev odobren)"
+            detail = f"**Datum:** {when}\n**Smena:** {req['shift']}\n**Koliko:** {_min_txt(req['minutes']).strip()}"
+            if req.get("cover_type"):
+                detail += f"\n**Pokriva cover za:** <@{req['cover_type']}>"
+            if req.get("reason"):
+                detail += f"\n**Razlog:** {req['reason']}"
         else:
             typ = COVER_TYPES.get(req["cover_type"], req["cover_type"])
             title = "COVER (zahtev odobren)"
@@ -8319,6 +8359,8 @@ class ReqDecisionView(discord.ui.View):
                 except Exception as e:
                     print("[COVER-OFFER] off take fail:", e, flush=True)
             asyncio.create_task(_off_after_approve(req))
+        if req.get("kind") in ("extend", "early") and req.get("cover_type"):
+            asyncio.create_task(_ext_covers_request(interaction.guild, req))
         if req.get("kind") == "cover":
             async def _cover_after_approve(g, rq):
                 sh = (rq.get("shift") or "").lower()
@@ -8623,6 +8665,75 @@ async def reqoff(interaction: discord.Interaction):
     )
 
 
+async def _ext_covers_request(guild, ext):
+    """Odobren /extend ili /early sa "za" → nečiji cover zahtev tog dana je rešen: ne šalje se/briše upit kolegama."""
+    try:
+        conn = _db()
+        row = conn.execute(
+            "SELECT * FROM lv_requests WHERE kind='cover' AND user_id=? AND date=? AND status IN ('pending','approved') "
+            "ORDER BY id DESC LIMIT 1", (int(ext["cover_type"]), ext["date"])).fetchone()
+        conn.close()
+        if not row:
+            return
+        cov = dict(row)
+        _COVER_NO_ASK.add(cov["id"])
+        n = await _cover_asks_delete(guild, cov["id"])
+        ch = guild.get_channel(int(cov["channel_id"])) if cov.get("channel_id") else None
+        if ch:
+            kind = "produžava smenu" if ext["kind"] == "extend" else "počinje ranije"
+            await ch.send(f"🤝 Cover za <@{cov['user_id']}> rešen: <@{ext['user_id']}> {kind} {_min_txt(ext['minutes']).strip()}"
+                          + (f" — obrisano upita kolegama: {n}" if n else " — upit se ne šalje kolegama."),
+                          allowed_mentions=discord.AllowedMentions(users=True))
+        print(f"[EXT] #{ext['id']} pokriva cover #{cov['id']} (obrisano {n})", flush=True)
+    except Exception as e:
+        print("[EXT] link cover fail:", e, flush=True)
+
+
+async def _ext_request(interaction, kind, datum, trajanje, za, razlog):
+    if not _in_ticket(interaction):
+        return await _deny_outside_ticket(interaction)
+    shift = await _require_shift(interaction)
+    if not shift:
+        return
+    d = parse_date_str(datum)
+    if not d:
+        return await interaction.response.send_message("❌ Loš datum. Izaberi iz menija.", ephemeral=True)
+    if d < _local_now().date():
+        return await interaction.response.send_message("❌ Datum je prošao.", ephemeral=True)
+    if trajanje <= 0:
+        return await interaction.response.send_message("❌ Trajanje mora biti veće od 0 (u minutima, npr. 60).", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    req_id = await asyncio.to_thread(
+        _req_insert, kind=kind, user_id=interaction.user.id, username=interaction.user.display_name, shift=shift,
+        date=d.isoformat(), cover_type=(str(za.id) if za else None), minutes=int(trajanje),
+        reason=(razlog or "").strip()[:300], status="pending", channel_id=interaction.channel.id,
+        created_at=_local_now().isoformat(),
+    )
+    head = "PRODUŽENJE SMENE" if kind == "extend" else "RANIJI POČETAK SMENE"
+    text = (f"📨 **ZAHTEV — {head}**\n"
+            f"**Chatter:** {interaction.user.mention} ({interaction.user.display_name})\n"
+            f"**Datum:** {d.strftime('%d.%m.%Y')} ({SR_WEEKDAYS[d.weekday()]})\n"
+            f"**Smena:** {shift}\n"
+            f"**{'Produžava za' if kind == 'extend' else 'Počinje ranije za'}:** {_min_txt(trajanje).strip()}")
+    if za:
+        text += f"\n**Pokriva cover za:** {za.mention}"
+    if (razlog or "").strip():
+        text += f"\n**Razlog:** {razlog.strip()[:300]}"
+    await _post_request(interaction, req_id, text)
+    await interaction.followup.send("✅ Zahtev poslat — čeka odobrenje menadžera.", ephemeral=True)
+
+
+async def handle_earlies(request):
+    """GET /earlies?date=YYYY-MM-DD&token=BRIDGE_TOKEN → odobreni /early za taj dan (lv-tg radi clock-in check ranije)."""
+    if not BRIDGE_TOKEN or request.query.get("token") != BRIDGE_TOKEN:
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+    iso = (parse_date_str(request.query.get("date", "")) or _local_now().date()).isoformat()
+    rows = [r for r in await asyncio.to_thread(approved_exts, iso, iso) if r["kind"] == "early"]
+    return web.json_response({"ok": True, "date": iso, "earlies": [
+        {"name": r.get("username") or "", "discord_id": str(r["user_id"]), "shift": r.get("shift") or "", "minutes": int(r.get("minutes") or 0)}
+        for r in rows]})
+
+
 async def reqcover_date_autocomplete(interaction: discord.Interaction, current: str):
     """Samo 3 datuma: danas, sutra, prekosutra."""
     today = _local_now().date()
@@ -8716,6 +8827,22 @@ async def reqcover(interaction: discord.Interaction, datum: str, tip: str, traja
         print("[COVER-PEND] add fail:", e, flush=True)
     await _post_request(interaction, req_id, text)
     await interaction.followup.send("✅ Zahtev za cover poslat — čeka odobrenje menadžera.", ephemeral=True)
+
+
+@tree.command(name="extend", description="Zahtev za produženje smene (ostaješ duže) — samo u tiketu", guild=GUILD_OBJ)
+@app_commands.describe(datum="Danas, sutra ili prekosutra", trajanje="Koliko minuta duže (npr. 60)",
+                       za="Čiji cover pokrivaš (opciono) — njegov /reqcover se tada rešava", razlog="Kratko (opciono)")
+@app_commands.autocomplete(datum=reqcover_date_autocomplete)
+async def extend_cmd(interaction: discord.Interaction, datum: str, trajanje: int, za: discord.Member = None, razlog: str = ""):
+    await _ext_request(interaction, "extend", datum, trajanje, za, razlog)
+
+
+@tree.command(name="early", description="Zahtev za raniji početak smene — samo u tiketu", guild=GUILD_OBJ)
+@app_commands.describe(datum="Danas, sutra ili prekosutra", trajanje="Koliko minuta ranije (npr. 60)",
+                       za="Čiji cover pokrivaš (opciono) — njegov /reqcover se tada rešava", razlog="Kratko (opciono)")
+@app_commands.autocomplete(datum=reqcover_date_autocomplete)
+async def early_cmd(interaction: discord.Interaction, datum: str, trajanje: int, za: discord.Member = None, razlog: str = ""):
+    await _ext_request(interaction, "early", datum, trajanje, za, razlog)
 
 
 _req_db_init()
@@ -9994,6 +10121,8 @@ CHELP_TEXT = (
     "`/shiftchange` — zamena smene sa kolegom za jedan dan (samo u tiketu, menadžer odobrava)\n"
     "`/shiftswap` — promena SVOJE smene za jedan dan, bez kolege (samo u tiketu, odobrava supervisor/manager)\n"
     "`/tipreassign` — prijava reassign TIPA (samo u reassign kanalima); fanov @ je uvek obavezan\n"
+    "`/extend datum trajanje [za] [razlog]` — zahtev da ostaneš duže u smeni (min); `za` = čiji cover pokrivaš (samo u tiketu)\n"
+    "`/early datum trajanje [za] [razlog]` — zahtev da počneš smenu ranije (min); bot ti tada proverava clock-in na novo vreme (samo u tiketu)\n"
     "`/stolen vrsta model [slika] [slika2]` — kolega ti je skinuo prodaju/tip: forma (iznos, ko je skinuo, fan's @, razlog) → ide supervizoru/manageru na pregled (samo u tvom tiketu)\n"
     "`/farm` — forma za farm unos\n"
     "`/crmtest` — link za CRM test\n"
